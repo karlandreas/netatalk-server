@@ -1,0 +1,20 @@
+services:
+  netatalk:
+    image: netatalk/netatalk:latest
+    volumes:
+      - afpshare:/mnt/afpshare
+      - afpbackup:/mnt/afpbackup
+      - /var/run/dbus:/var/run/dbus
+    environment:
+      - AFP_USER=
+      - AFP_PASS=
+      - AFP_USER2=
+      - AFP_PASS2=
+      - AFP_GROUP=afpusers
+      - ATALKD_INTERFACE=
+      - TZ=
+volumes:
+  afpshare:
+    name: afpshare
+  afpbackup:
+    name: afpbackup

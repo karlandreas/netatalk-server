@@ -1,0 +1,1086 @@
+# Japanese translations for Netatalk documentation
+# Netatalk ドキュメントの日本語訳
+# Copyright (C) 2015-2017 Eiichirou UDA
+# Copyright (C) 2015-2017 HAT <hat@fa2.so-net.ne.jp>
+# Copyright (C) 2024-2026 Daniel Markstedt <daniel@mindani.net>
+# This file is distributed under the same license as the Netatalk package.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: Netatalk 4.5.0\n"
+"POT-Creation-Date: 2026-09-14 22:40+0200\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: Daniel Markstedt <daniel@mindani.net>\n"
+"Language-Team: none\n"
+"Language: ja\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#. type: Title ####
+#: manual/Configuration.md:14 manual/Upgrading.md:153
+#, no-wrap
+msgid "afp.conf"
+msgstr ""
+
+#. type: Title #
+#: manual/Upgrading.md:1
+#, no-wrap
+msgid "Upgrading from prior Netatalk versions"
+msgstr "以前の Netatalk バージョンからのアップグレード"
+
+#. type: Title ##
+#: manual/Upgrading.md:3
+#, no-wrap
+msgid "Upgrading from Netatalk 4.5"
+msgstr "Netatalk 4.5 からのアップグレード"
+
+#. type: Plain text
+#: manual/Upgrading.md:8
+msgid ""
+"Netatalk 4.6 changes how the credential store used by the SRP UAM is "
+"maintained. Review the following steps before starting the new server if "
+"**uams_srp.so** is enabled."
+msgstr ""
+"Netatalk 4.6 では、SRP UAM が使用する資格情報ストアの管理方法が変更される。"
+"**uams_srp.so** が有効になっている場合は、新しいサーバーを起動する前に、以下"
+"の手順を確認すること。"
+
+#. type: Title ###
+#: manual/Upgrading.md:9
+#, no-wrap
+msgid "afppasswd invocation"
+msgstr "afppasswd の呼び出し"
+
+#. type: Plain text
+#: manual/Upgrading.md:15
+#, no-wrap
+msgid ""
+"**afppasswd** again accepts **-p** *path* for a non-default credential store.\n"
+"In SRP mode, *path* is the verifier directory and must match **srp verifier\n"
+"path** in *afp.conf*. With **-r**, it is the Randnum password file and must\n"
+"match **passwd file**. The compiled-in default covers packaged installations.\n"
+msgstr ""
+"**afppasswd** は再び、非デフォルトの資格情報ストアに対して **-p** *path* を受け入れる。\n"
+"SRP モードでは、*path* は検証ディレクトリであり、*afp.conf* の **srp verifier\n"
+"path** と一致する必要がある。**-r** を使用する場合、それは Randnum パスワードファイルであり、\n"
+"**passwd file** と一致する必要がある。コンパイル時に組み込まれたデフォルトは、\n"
+"パッケージ化されたインストールをカバーしている。\n"
+
+#. type: Plain text
+#: manual/Upgrading.md:17
+msgid ""
+"For example, with a **srp verifier path** setting of */path/to/verifiers*, "
+"run:"
+msgstr ""
+"例えば、**srp verifier path** が */path/to/verifiers* に設定されている場合、"
+"次のように実行する："
+
+#. type: Plain text
+#: manual/Upgrading.md:19
+#, no-wrap
+msgid "    sudo afppasswd -p /path/to/verifiers -a alice\n"
+msgstr ""
+
+#. type: Plain text
+#: manual/Upgrading.md:23
+msgid ""
+"Regular users may use **-p** when changing their own SRP verifier. It grants "
+"no additional privilege: filesystem permissions enforce access, so selecting "
+"someone else's store results in an access error."
+msgstr ""
+"通常のユーザーは、自分の SRP 検証を変更する際に **-p** を使用できる。追加の特"
+"権は付与されない：ファイルシステムのアクセス権がアクセスを強制するため、他人"
+"のストアを選択するとアクセスエラーになる。"
+
+#. type: Title ###
+#: manual/Upgrading.md:24
+#, no-wrap
+msgid "SRP verifier migration"
+msgstr "SRP 検証の移行"
+
+#. type: Plain text
+#: manual/Upgrading.md:34
+msgid ""
+"SRP no longer uses one shared *afppasswd.srp* flat file. Its configured path "
+"is now a root-owned verifier directory containing one file for each numeric "
+"uid. Each verifier file is mode 0600. Active verifiers are user-owned, "
+"allowing enrolled users to change their own SRP password without giving "
+"**afppasswd** elevated privileges. Disabled placeholders are root-owned and "
+"cannot be enabled by the corresponding local user. Root enrolls a user with "
+"**afppasswd -a** *username*: ownership is transferred to the user only after "
+"a real verifier has been written and synchronized."
+msgstr ""
+"SRP はもはや、1 つの共有された *afppasswd.srp* フラットファイルを使用しない。"
+"設定されたパスは、現在、数値 uid ごとに 1 つのファイルを含む root 所有の検証"
+"ディレクトリである。各検証ファイルのモードは 0600 である。アクティブな検証は"
+"ユーザー所有であり、登録済みユーザーが自分の SRP パスワードを変更できるように"
+"するため、**afppasswd** に昇格した特権を与える必要はない。無効なプレースホル"
+"ダーは root 所有であり、対応するローカルユーザーによって有効化することはでき"
+"ない。root は **afppasswd -a** *username* を使用してユーザーを登録する：実際"
+"の検証が書き込まれ同期された後にのみ、所有権がユーザーに移される。"
+
+#. type: Plain text
+#: manual/Upgrading.md:44
+msgid ""
+"If a restore changes an enrolled verifier's ownership or mode, stop **afpd** "
+"and repair that uid-named file as root before restarting it. Restore "
+"ownership to the matching local user and mode 0600; for example, alice's "
+"verifier at a custom path can be repaired with **chown** *alice* */path/to/"
+"verifiers/$(id -u alice)* followed by **chmod 0600** on that file.  Do not "
+"apply this to root-owned disabled placeholders: use **afppasswd -a** "
+"*username* to set a password and re-enable the account. A verifier with more "
+"than one hard link must be replaced or have its additional links removed."
+msgstr ""
+"復元によって登録済みの検証の所有権またはモードが変更された場合、**afpd** を停"
+"止し、再起動する前に root としてその uid 名のファイルを修復する。所有権を一致"
+"するローカルユーザーに戻し、モードを 0600 に設定する。例えば、カスタムパスに"
+"ある alice の検証は、**chown** *alice* */path/to/verifiers/$(id -u alice)* を"
+"使用して修復し、その後そのファイルに **chmod 0600** を適用することで修復でき"
+"る。root 所有の無効なプレースホルダーにはこれを適用しないこと：**afppasswd "
+"-a** *username* を使用してパスワードを設定し、アカウントを再有効化すること。"
+"複数のハードリンクを持つ検証は、置き換えるか追加のリンクを削除する必要があ"
+"る。"
+
+#. type: Plain text
+#: manual/Upgrading.md:48
+msgid ""
+"In *afp.conf*, the new **srp verifier path** option replaces the old **srp "
+"passwd file** option. The old name is still accepted as a deprecated alias, "
+"but its value is now interpreted as a directory and logs a migration warning."
+msgstr ""
+"*afp.conf* では、新しい **srp verifier path** オプションが古い **srp passwd "
+"file** オプションに置き換わる。古い名前は非推奨のエイリアスとしてまだ受け入れ"
+"られるが、その値は現在ディレクトリとして解釈され、移行警告をログに記録する。"
+
+#. type: Plain text
+#: manual/Upgrading.md:51
+msgid ""
+"Existing SRP credentials must be migrated before users can log in with their "
+"existing passwords. The migration is performed with **afppasswd -m**."
+msgstr ""
+"既存の SRP 資格情報は、ユーザーが既存のパスワードでログインできるようにする前"
+"に移行する必要がある。移行は **afppasswd -m** で実行される。"
+
+#. type: Bullet: '1. '
+#: manual/Upgrading.md:53
+msgid "Stop **netatalk** and keep it stopped for the complete migration."
+msgstr "**netatalk** を停止し、完全な移行の間は停止したままにする。"
+
+#. type: Bullet: '2. '
+#: manual/Upgrading.md:57
+msgid ""
+"If your *afp.conf* explicitly configures the **srp passwd file** path, "
+"update it to the **srp verifier path** option pointing to the location of "
+"the existing flat file to be migrated."
+msgstr ""
+"*afp.conf* が明示的に **srp passwd file** パスを設定している場合、既存のフ"
+"ラットファイルの場所を指す **srp verifier path** オプションに更新する。"
+
+#. type: Bullet: '3. '
+#: manual/Upgrading.md:59
+msgid "Run the migration as root. For the standard configuration, use:"
+msgstr "root として移行を実行する。標準構成では、次のように使用する："
+
+#. type: Plain text
+#: manual/Upgrading.md:61
+#, no-wrap
+msgid "       sudo afppasswd -m\n"
+msgstr ""
+
+#. type: Plain text
+#: manual/Upgrading.md:63
+#, no-wrap
+msgid "   If the verifier path is non-default, pass that directory:\n"
+msgstr "   検証パスがデフォルトでない場合は、そのディレクトリを渡す：\n"
+
+#. type: Plain text
+#: manual/Upgrading.md:65
+#, no-wrap
+msgid "       sudo afppasswd -m -p /path/to/verifiers\n"
+msgstr ""
+
+#. type: Plain text
+#: manual/Upgrading.md:73
+#, no-wrap
+msgid ""
+"   The migration preserves the existing salts and verifiers, so users keep\n"
+"   their SRP passwords. Active credentials become user-owned; disabled\n"
+"   placeholders remain root-owned and require root's **afppasswd -a** before\n"
+"   use. It validates all records and local accounts, creates\n"
+"   the new directory atomically, and retains the original flat file as\n"
+"   *afppasswd.srp.legacy* (or a numbered sibling). Do not start **netatalk** if\n"
+"   migration reports a failure; resolve the reported condition first.\n"
+msgstr ""
+"   移行は既存のソルトと検証を保持するため、ユーザーは SRP パスワードを保持する。\n"
+"   アクティブな資格情報はユーザー所有となる。無効なプレースホルダーは root 所有のままであり、使用する前に root の **afppasswd -a** が必要である。\n"
+"   すべてのレコードとローカルアカウントを検証し、新しいディレクトリを原子性に作成し、\n"
+"   元のフラットファイルを *afppasswd.srp.legacy*（または番号付きの兄弟）として保持する。\n"
+"   移行が失敗した場合は **netatalk** を起動しないこと。まず報告された条件を解決すること。\n"
+
+#. type: Bullet: '4. '
+#: manual/Upgrading.md:77
+msgid ""
+"Start **netatalk** and test an SRP login. Thereafter, a local user changes "
+"that user's SRP password simply with **afppasswd**. An administrator uses "
+"**afppasswd -a** *username* to set or reset a user's SRP credential."
+msgstr ""
+"**netatalk** を起動し、SRP ログインをテストする。その後、ローカルユーザーは単"
+"に **afppasswd** を使用してそのユーザーの SRP パスワードを変更する。管理者は "
+"**afppasswd -a** *username* を使用してユーザーの SRP 資格情報を設定またはリ"
+"セットする。"
+
+#. type: Plain text
+#: manual/Upgrading.md:82
+msgid ""
+"Alternatively, if retaining user passwords is not desired: delete the legacy "
+"file, typically at */etc/netatalk/afppasswd.srp*, and initialize a new store "
+"with **afppasswd -c**. This creates root-owned disabled placeholders; set "
+"passwords individually as root with **afppasswd -a** *username* to enroll "
+"users."
+msgstr ""
+"あるいは、ユーザーパスワードを保持することが望ましくない場合：レガシーファイ"
+"ル（通常は */etc/netatalk/afppasswd.srp* にある）を削除し、**afppasswd -c** "
+"で新しいストアを初期化する。これにより root 所有の無効なプレースホルダーが作"
+"成される。**afppasswd -a** *username* を使用して root として個別にパスワード"
+"を設定し、ユーザーを登録する。"
+
+#. type: Plain text
+#: manual/Upgrading.md:90
+msgid ""
+"After enrollment, users own their verifier and can replace it directly.  The "
+"old-password proof and optional CrackLib check in **afppasswd** do not "
+"enforce server-wide password policy. To disable future SRP logins for a "
+"user, run **afppasswd -d** *username* as root. It replaces the uid verifier "
+"with a root-owned disabled placeholder (and creates one if it is absent); "
+"use **afppasswd -a** *username* to set a password and re-enable the "
+"account.  Existing sessions and other UAMs are unaffected."
+msgstr ""
+"登録後、ユーザーは自分の検証を所有し、直接置き換えることができる。"
+"**afppasswd** の古いパスワードの証明とオプションの CrackLib チェックは、サー"
+"バー全体のパスワードポリシーを強制しない。ユーザーの将来の SRP ログインを無効"
+"にするには、root として **afppasswd -d** *username* を実行する。これにより、"
+"uid 検証が root 所有の無効なプレースホルダーに置き換えられる（存在しない場合"
+"は作成される）；**afppasswd -a** *username* を使用してパスワードを設定し、ア"
+"カウントを再有効化する。既存のセッションや他の UAM は影響を受けない。"
+
+#. type: Title ###
+#: manual/Upgrading.md:91
+#, no-wrap
+msgid "Randnum hardening"
+msgstr "Randnum の強化"
+
+#. type: Plain text
+#: manual/Upgrading.md:96
+msgid ""
+"Randnum remains a legacy, weak UAM intended only for old clients. Managing "
+"its *afppasswd* file is now root-only: use **afppasswd -r -a** *username* to "
+"reset or update a Randnum credential."
+msgstr ""
+"Randnum は依然として古いクライアント専用のレガシーで弱い UAM である。その "
+"*afppasswd* ファイルの管理は現在 root のみ：**afppasswd -r -a** *username* を"
+"使用して Randnum 資格情報をリセットまたは更新する。"
+
+#. type: Title ##
+#: manual/Upgrading.md:97
+#, no-wrap
+msgid "Upgrading from Netatalk 3"
+msgstr "Netatalk 3 からのアップグレード"
+
+#. type: Plain text
+#: manual/Upgrading.md:103
+msgid ""
+"Upgrading to Netatalk 4 from Netatalk 3 is trivial. Just install the new "
+"version on top of the old one. The primary difference is that Netatalk 4 "
+"brings back essential AppleTalk services, configuration files, and tools "
+"that were removed between Netatalk 2 and Netatalk 3."
+msgstr ""
+"Netatalk 3 から Netatalk 4 へのアップグレードは簡単。古いバージョンの上に新し"
+"いバージョンをインストールするだけ。Netatalk 4 での主要な変更点は、Netatalk "
+"2 と Netatalk 3 の間で削除された AppleTalk サービス、構成ファイル、およびツー"
+"ルを一部復活させたことである。"
+
+#. type: Plain text
+#: manual/Upgrading.md:107
+msgid ""
+"Notably, the **atalkd** daemon with its **atalkd.conf** configuration file, "
+"and the **papd** daemon with its **papd.conf** configuration file are once "
+"more available."
+msgstr ""
+"主に、**atalkd** デーモンと **atalkd.conf** 設定ファイル、また **papd** デー"
+"モンと **papd.conf** 設定ファイルが追加された。"
+
+#. type: Plain text
+#: manual/Upgrading.md:111
+msgid ""
+"A handful of options in *afp.conf* have been changed or removed "
+"incrementally throughout the Netatalk v4 release history.  See the table of "
+"old and new option names below for details."
+msgstr ""
+"*afp.conf* の一部のオプションは Netatalk v4 のリリース履歴を通じて段階的に変"
+"更または削除されている。詳細は以下の新旧オプション名対応表を参照のこと。"
+
+#. type: Plain text
+#: manual/Upgrading.md:124
+#, no-wrap
+msgid ""
+"| v3 afp.conf        | v4 afp.conf      | Change in | Remarks                                                  |\n"
+"| ------------------ | ---------------- | --------- | -------------------------------------------------------- |\n"
+"| afp read locks     | strict locking   | 4.6.0     | old name is a deprecated synonym that logs a warning     |\n"
+"| appledouble        | -                | 4.2.0     | controlled solely by 'ea' now                            |\n"
+"| dircachesize       | dircache size    | 4.5.0     | -                                                        |\n"
+"| fce ignore names   | fce ignore names | 4.2.0     | comma delineation rather than forward slash delineation  |\n"
+"| root postexec      | -                | 4.1.0     | use 'postexec' instead                                   |\n"
+"| root preexec       | -                | 4.1.0     | use 'preexec' instead                                    |\n"
+"| root preexec close | -                | 4.1.0     | use 'preexec close' instead                              |\n"
+"| start dbus         | -                | 4.1.0     | D-Bus is controlled with 'spotlight'                     |\n"
+"| start tracker      | -                | 4.1.0     | Tracker/Localsearch is controlled with 'spotlight'       |\n"
+"| zeroconf name      | server name      | 4.2.0     | now applies to Classic Mac OS clients too                |\n"
+msgstr ""
+"| v3 afp.conf | v4 afp.conf | 変更バージョン | 詳細 |\n"
+"|----|----|----|----|\n"
+"| afp read locks | strict locking | 4.6.0 | 古い名前は非推奨の同義語であり、警告をログに記録する |\n"
+"| appledouble | - | 4.2.0 | 'ea' のみで制御されるようになった |\n"
+"| dircachesize | dircache size | 4.5.0 | - |\n"
+"| fce ignore names | fce ignore names | 4.2.0 | スラッシュ区切りからカンマ区切りへ |\n"
+"| root postexec | - | 4.1.0 | 'postexec' を使用する |\n"
+"| root preexec | - | 4.1.0 | 'preexec' を使用する |\n"
+"| root preexec close | - | 4.1.0 | 'preexec close' を使用する |\n"
+"| start dbus | - | 4.1.0 | D-Bus は 'spotlight' で制御 |\n"
+"| start tracker | - | 4.1.0 | Tracker/Localsearch は 'spotlight' で制御 |\n"
+"| zeroconf name | server name | 4.2.0 | Classic Mac OS クライアントにも適用されるようになった |\n"
+
+#. type: Title ###
+#: manual/Upgrading.md:125
+#, no-wrap
+msgid "afpstats breaking changes"
+msgstr "afpstats の破壊的変更点"
+
+#. type: Plain text
+#: manual/Upgrading.md:131
+msgid ""
+"The **afpstats** tool was introduced as a replacement for the historical "
+"**macusers** script in Netatalk 3.0. In its original shape, the tool "
+"communicated with *afpd* over D-Bus, but as of Netatalk 4.5 it has been "
+"rewritten to use a standard Unix socket for simplicity and portability."
+msgstr ""
+"**afpstats** ツールは Netatalk 3.0 で歴史的な **macusers** スクリプトの代替と"
+"して導入された。最初の形では、ツールは D-Bus を介して *afpd* と通信していた"
+"が、Netatalk 4.5 以降はシンプルさと移植性のために標準的な Unix ソケットを使用"
+"するように書き換えられた。"
+
+#. type: Plain text
+#: manual/Upgrading.md:134
+msgid ""
+"If you upgrade from a previous version, you may need to manually delete the "
+"*netatalk-dbus.conf* file which is usually stored in */usr/share/dbus-1/"
+"system.d*."
+msgstr ""
+"以前のバージョンからアップグレードする場合、通常は */usr/share/dbus-1/"
+"system.d* に保存されている *netatalk-dbus.conf* ファイルを手動で削除する必要"
+"があるかもしれない。"
+
+#. type: Title ##
+#: manual/Upgrading.md:135
+#, no-wrap
+msgid "Upgrading from Netatalk 2"
+msgstr "Netatalk 2 からのアップグレード"
+
+#. type: Plain text
+#: manual/Upgrading.md:138
+msgid "There are three major changes between Netatalk 2 and Netatalk 4:"
+msgstr "Netatalk 4 の主要な変更は以下の3点："
+
+#. type: Bullet: '1. '
+#: manual/Upgrading.md:141
+msgid ""
+"New configuration files that replaces most of the previous ones: *afp.conf* "
+"and *extmap.conf*"
+msgstr ""
+"これまでの AFP 設定ファイルすべてが廃止され、AFP に関してのほぼ全オプション名"
+"を変更し、新しい設定ファイルを追加した： *afp.conf* と *extmap.conf*"
+
+#. type: Bullet: '2. '
+#: manual/Upgrading.md:144
+msgid ""
+"New backend for file metadata which stores metadata in extended attributes "
+"of the filesystem."
+msgstr ""
+"ファイルメタデータをファイルシステムの拡張属性に保存する新しいバックエンド。"
+
+#. type: Bullet: '3. '
+#: manual/Upgrading.md:150
+msgid ""
+"The AppleTalk transport layer is disabled by default. If you want to use "
+"Netatalk with very old Macs, turn it on with the **appletalk = yes** option "
+"in *afp.conf*. Then start the **atalkd** daemon before **netatalk** in order "
+"to activate the AppleTalk transport layer."
+msgstr ""
+"AppleTalk トランスポート層はデフォルトで無効になっている。非常に古い Mac で "
+"Netatalk を使用する場合は、*afp.conf* にて **appletalk = yes** オプションで有"
+"効にしてください。 それから、**netatalk** を起動する前に **atalkd** デーモン"
+"を立ち上げてください。"
+
+#. type: Title ###
+#: manual/Upgrading.md:151
+#, no-wrap
+msgid "New configuration"
+msgstr "設定まわりの変更点"
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:156
+msgid "ini style syntax (akin to Samba's smb.conf)"
+msgstr "（Samba の smb.conf のような） \"ini\" スタイルの構文"
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:158
+msgid "one to rule them all: configure AFP settings and volumes in one file"
+msgstr ""
+"一つで設定すべてを指示するという点： AFP 及びボリュームの構成を共に一つのファ"
+"イルで設定することになるという点"
+
+#. type: Plain text
+#: manual/Upgrading.md:161
+msgid ""
+"- obsoletes *afpd.conf*, *netatalk.conf*, *AppleVolumes.default* and "
+"*afp_ldap.conf*"
+msgstr ""
+"- *afpd.conf*、 *netatalk.conf*、 *AppleVolumes.default* 及び、 "
+"*afp_ldap.conf* の廃止"
+
+#. type: Plain text
+#: manual/Upgrading.md:164
+#, no-wrap
+msgid ""
+"> ***WARNING:*** Most option names have changed. Read the full manpage\n"
+"[afp.conf](afp.conf.5.html) for details.\n"
+msgstr ""
+"> **【警告】** ほとんどのオプション名は変更されたので、詳細については\n"
+"[afp.conf](afp.conf.5.html) の manpage 全体を読むこと\n"
+
+#. type: Title ####
+#: manual/Upgrading.md:165
+#, no-wrap
+msgid "extmap.conf"
+msgstr ""
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:168
+msgid "maps file extensions to Classic Mac OS type/creator"
+msgstr "Classic Mac OS type/creator と拡張子の関連付け"
+
+#. type: Plain text
+#: manual/Upgrading.md:171
+msgid ""
+"- unlike 2.x, the mappings are disabled by default; uncomment the lines in "
+"the file to enable them"
+msgstr ""
+"- 2.x とは異なり、マッピングはデフォルトで無効になっている。有効にするには、"
+"ファイル内の行のコメントを解除する"
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:173
+msgid "obsoletes *AppleVolumes.system*"
+msgstr "*AppleVolumes.system* の廃止"
+
+#. type: Title ###
+#: manual/Upgrading.md:174
+#, no-wrap
+msgid "New metadata backend"
+msgstr "新たなメタデータバックエンド"
+
+#. type: Plain text
+#: manual/Upgrading.md:178
+msgid ""
+"New file metadata backend **ea = sys** which stores macOS extended "
+"attributes and Classic Mac OS resource forks in extended attributes of the "
+"filesystem."
+msgstr ""
+"macOS拡張属性およびClassic Mac OS リソースフォークをファイルシステムの拡張属"
+"性に保存する **ea = sys** という新しいバックエンド。"
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:180
+msgid "default backend (!)"
+msgstr "デフォルトのバックエンドである（！）"
+
+#. type: Plain text
+#: manual/Upgrading.md:183
+msgid ""
+"- requires a filesystem with Extended Attributes, fallback is AppleDouble v2 "
+"which is enabled with **ea = ad**"
+msgstr ""
+"- 拡張属性のあるファイルシステムが必須。 さもなくば **ea = ad** オプションの"
+"使用が代替となる"
+
+#. type: Plain text
+#: manual/Upgrading.md:186
+msgid ""
+"- on the fly conversion from AppleDouble v2 to Extended Attributes when "
+"accessed by clients, enabled with **convert appledouble = yes**"
+msgstr ""
+"- クライアントによるアクセス時に AppleDouble v2 から拡張属性へのオンザフライ"
+"変換が行われる。**convert appledouble = yes** で有効化される。"
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:188
+msgid "**dbd** can be used to do conversion in one shot"
+msgstr "一括で変換する場合 **dbd** を用いることができる"
+
+#. type: Plain text
+#: manual/Upgrading.md:190
+msgid "Implementation details:"
+msgstr "実装の詳細："
+
+#. type: Plain text
+#: manual/Upgrading.md:193
+msgid ""
+"- stores Mac Metadata (e.g. FinderInfo, AFP Flags, Comment, CNID) in an "
+"Extended Attributed named *org.netatalk.Metadata*"
+msgstr ""
+"- Mac のメタデータ（すなわち FinderInfo、AFP フラグ、コメント、CNID）は "
+"*org.netatalk.Metadata*という名前の拡張属性に保存される。"
+
+#. type: Bullet: '  - '
+#: manual/Upgrading.md:197
+msgid ""
+"Additionally, on macOS hosts running Netatalk 4.1.0 or later, FinderInfo is "
+"natively stored in the file system and appears as an Extended Attribute "
+"named *com.apple.FinderInfo*"
+msgstr ""
+"さらに、Netatalk 4.1.0以降を実行しているmacOSホストでは、FinderInfo はファイ"
+"ルシステムにネイティブに保存され、*com.apple.FinderInfo*という名前の拡張属性"
+"として表示される。"
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:199
+msgid "stores Mac ResourceFork either in"
+msgstr "マックのリソースフォークは："
+
+#. type: Bullet: '  - '
+#: manual/Upgrading.md:202
+msgid ""
+"an Extended Attribute named *org.netatalk.ResourceFork* on Solaris w. ZFS, "
+"or in"
+msgstr ""
+"ZFSを用いたSolarisでは*org.netatalk.ResourceFork*という拡張属性に保存される。"
+
+#. type: Bullet: '  - '
+#: manual/Upgrading.md:205
+msgid "an extra AppleDouble file named *._file* for a file named *file*, or"
+msgstr ""
+"ないしは、ファイル名が*file*であるものに対して各々、*._file*という名の別の"
+"AppleDoubleファイルに保存される。"
+
+#. type: Bullet: '  - '
+#: manual/Upgrading.md:208
+msgid ""
+"natively stored in the resource fork on macOS hosts as of Netatalk 4.1.0."
+msgstr ""
+"Netatalk 4.1.0 以降、macOS ホスト上のリソースフォークにネイティブに保存されて"
+"いる。"
+
+#. type: Plain text
+#: manual/Upgrading.md:216
+msgid ""
+"- the format of the .\\_ file is exactly as the Mac’s CIFS client expects it "
+"when accessing the same filesystem via a CIFS server (Samba), thus you can "
+"have parallel access from Macs to the same dataset via AFP and CIFS without "
+"the risk of losing data (resources or metadata).  Accessing the same dataset "
+"with CIFS from Windows clients will still break the coupling of *file* and "
+"*._file* on non ZFS filesystems (see above), so for this we still need an "
+"enhanced Samba VFS module."
+msgstr ""
+"- \".\\_\" ファイルのフォーマットは、たとえそのファイルシステムにCIFSサーバー"
+"（Samba）経由でアクセスした場合でも、マックのCIFSクライアントが想定している"
+"フォーマットと全く同じである。なので、データを失う危険性（リソースもメタデー"
+"タも）なく、マックから同じデータセットにAFP経由とCIFS経由と並行してアクセスす"
+"ることができる。一方、Windowsクライアントから当該データセットにCIFS経由でアク"
+"セスした場合は、非ZFSファイルシステムでは未だに*file*と*._file*の紐付けを失う"
+"こととなるであろう（上記参照。）今のところその点で拡張Samba VFSモジュールが必"
+"要である。"
+
+#. type: Title ###
+#: manual/Upgrading.md:217
+#, no-wrap
+msgid "Other major changes"
+msgstr "そのほかの主要な変更点"
+
+#. type: Plain text
+#: manual/Upgrading.md:222
+msgid ""
+"- New service controller daemon [netatalk](netatalk.8.html) which is "
+"responsible for starting and restarting the AFP and CNID daemons. All "
+"bundled start scripts have been updated, make sure to update yours!"
+msgstr ""
+"- AFP 及び CNID デーモンの起動・再起動を担う新しいサービスコントローラデーモ"
+"ン [netatalk](netatalk.8.html) の導入。バンドルされているスタートスクリプト"
+"が すべて更新されているため、自分の環境でもアップデートされているか確認する必"
+"要あり！"
+
+#. type: Plain text
+#: manual/Upgrading.md:226
+msgid ""
+"- All CNID databases are now stored in a *netatalk/CNID* subdirectory of "
+"your system's state directory path, e.g. */var/lib*, rather than in the "
+"individual shared volume directories"
+msgstr ""
+"- CNID データベースはデフォルトではシステムの状態ディレクトリパス（例：*/var/"
+"lib*）の下にある *netatalk/CNID* サブディレクトリに保存されるようになった。以"
+"前は各共有ボリュームにて保存されていた。"
+
+#. type: Plain text
+#: manual/Upgrading.md:229
+msgid ""
+"- Netatalk 2.x volume options **usedots** and **upriv** now enabled by "
+"default"
+msgstr ""
+"- Netatalk 2.xのボリュームオプション**usedots**及び**upriv**はデフォルトと"
+"なった。"
+
+#. type: Bullet: '- '
+#: manual/Upgrading.md:231
+msgid "Removed SLP and AFP proxy support"
+msgstr "SLP 及び AFP プロキシのサポート機能は削除。"
+
+#. type: Title ###
+#: manual/Upgrading.md:232
+#, no-wrap
+msgid "Upgrading procedure"
+msgstr "アップグレード手段"
+
+#. type: Bullet: '1. '
+#: manual/Upgrading.md:235
+msgid "Stop Netatalk 2.x"
+msgstr "Netatalk 2.x を停止する"
+
+#. type: Bullet: '2. '
+#: manual/Upgrading.md:237
+msgid "Install Netatalk 4"
+msgstr "Netatalk 4 をインストールする"
+
+#. type: Bullet: '3. '
+#: manual/Upgrading.md:239
+msgid "Manually recreate configurations in *afp.conf* and *extmap.conf*"
+msgstr "設定 *afp.conf* 及び *extmap.conf* を自力で書き換える"
+
+#. type: Bullet: '4. '
+#: manual/Upgrading.md:243
+msgid ""
+"Update your Netatalk init script to start **netatalk** instead of **afpd** "
+"and **cnid_metad**, or replace it with the appropriate stock init script for "
+"your system."
+msgstr ""
+"**afpd** と **cnid_metad** の代わりに **netatalk** 起動にのみ関連している、 "
+"Netatalk 起動スクリプトを更新するか、標準の起動スクリプトに置き換える。"
+
+#. type: Bullet: '5. '
+#: manual/Upgrading.md:247
+msgid ""
+"Move *afp_voluuid.conf* and *afp_signature.conf* to the localstate directory "
+"(default *$prefix/var/netatalk/*), you can use **afpd -v** in order to find "
+"the correct path"
+msgstr ""
+"*afp_voluuid.conf* 及び *afp_signature.conf* を localstate ディレクトリ （デ"
+"フォルトでは *$prefix/var/netatalk/*）、に移動。 正しいパスを見つけるために "
+"**afpd -v** コマンドが有用"
+
+#. type: Bullet: '6. '
+#: manual/Upgrading.md:249
+msgid "Start Netatalk 4"
+msgstr "Netatalk 4 を起動する"
+
+#. type: Title ###
+#: manual/Upgrading.md:250
+#, no-wrap
+msgid "Old and new configuration file names"
+msgstr "新旧設定ファイル名"
+
+#. type: Plain text
+#: manual/Upgrading.md:263
+#, no-wrap
+msgid ""
+"| Old File Name        | New File Name      | Remarks                       |\n"
+"|----------------------|--------------------|-------------------------------|\n"
+"| -                    | afp.conf           | new ini-style format          |\n"
+"| afp_signature.conf   | afp_signature.conf | moved to $localstatedir       |\n"
+"| afp_voluuid.conf     | afp_voluuid.conf   | moved to $localstatedir       |\n"
+"| netatalk.conf        | -                  | obsolete                      |\n"
+"| afpd.conf            | -                  | merged into afp.conf          |\n"
+"| afp_ldap.conf        | -                  | merged into afp.conf          |\n"
+"| AppleVolumes.default | -                  | merged into afp.conf          |\n"
+"| AppleVolumes.system  | extmap.conf        | introduced in netatalk 3.0.2  |\n"
+"| ~/.AppleVolumes      | -                  | obsolete                      |\n"
+msgstr ""
+"| 旧ファイル名 | 新ファイル名 | 注記 |\n"
+"|----|----|----|\n"
+"| - | afp.conf | 新しい \"ini\" 様式のフォーマット |\n"
+"| afp_signature.conf | afp_signature.conf | 厳密には $localstatedir に移動 |\n"
+"| afp_voluuid.conf | afp_voluuid.conf | 厳密には $localstatedir に移動 |\n"
+"| netatalk.conf | - | 廃止 |\n"
+"| afpd.conf | - | afp.conf に統合された |\n"
+"| afp_ldap.conf | - | afp.conf に統合された |\n"
+"| AppleVolumes.default | - | afp.conf に統合された |\n"
+"| AppleVolumes.system | extmap.conf | netatalk 3.0.2 から採用 |\n"
+"| ~/.AppleVolumes | - | 廃止 |\n"
+
+#. type: Title ###
+#: manual/Upgrading.md:264
+#, no-wrap
+msgid "Old and new option names"
+msgstr "新旧オプション対応表"
+
+#. type: Plain text
+#: manual/Upgrading.md:268
+msgid ""
+"Mappings from netatalk.conf (Debian: */etc/default/netatalk*) to afp.conf or "
+"to the means of invocation"
+msgstr ""
+"netatalk.conf (Debianの場合は/etc/default/netatalk) から afp.conf への対応"
+"表、および起動手段の対応表"
+
+#. type: Plain text
+#: manual/Upgrading.md:287
+#, no-wrap
+msgid ""
+"| Old netatalk.conf  | New afp.conf    | Old Default Value        | New Default Value        | Section | Remarks                       |\n"
+"|--------------------|-----------------|--------------------------|--------------------------|---------|-------------------------------|\n"
+"| ATALK_NAME         | hostname        | -                        | -                        | (G)     | use gethostname() by default  |\n"
+"| ATALK_UNIX_CHARSET | unix charset    | LOCALE                   | UTF8                     | (G)     | -                             |\n"
+"| ATALK_MAC_CHARSET  | mac charset     | MAC_ROMAN                | MAC_ROMAN                | (G)/(V) | -                             |\n"
+"| CNID_METAD_RUN     | -               | yes                      | -                        | -       | controlled by netatalk(8)     |\n"
+"| AFPD_RUN           | -               | yes                      | -                        | -       | controlled by netatalk(8)     |\n"
+"| AFPD_MAX_CLIENTS   | max connections | 20                       | 200                      | (G)     | -                             |\n"
+"| AFPD_UAMLIST       | uam list        | uams_dhx.so,uams_dhx2.so | uams_dhx2.so             | (G)     | -                             |\n"
+"| AFPD_GUEST         | guest account   | nobody                   | nobody                   | (G)     | -                             |\n"
+"| CNID_CONFIG        | log level       | log_note                 | cnid:note                | (G)     | -                             |\n"
+"| CNID_CONFIG        | log file        | -                        | -                        | (G)     | -                             |\n"
+"| ATALKD_RUN         | -               | no                       | -                        | -       | controlled by the init system |\n"
+"| PAPD_RUN           | -               | no                       | -                        | -       | controlled by the init system |\n"
+"| TIMELORD_RUN       | -               | no                       | -                        | -       | controlled by the init system |\n"
+"| A2BOOT_RUN         | -               | no                       | -                        | -       | controlled by the init system |\n"
+"| ATALK_BGROUND      | -               | no                       | -                        | -       | obsolete                      |\n"
+"| ATALK_ZONE         | ddp zone        | -                        | -                        | (G)     | introduced in 4.0.0           |\n"
+msgstr ""
+"| 旧 netatalk.conf | 新 afp.conf | 旧デフォルト値 | 新デフォルト値 | セクション | 詳細 |\n"
+"|----|----|----|----|----|----|\n"
+"| ATALK_NAME | hostname | - | - | (G) | デフォルトでは gethostname() を使用 |\n"
+"| ATALK_UNIX_CHARSET | unix charset | LOCALE | UTF8 | (G) | - |\n"
+"| ATALK_MAC_CHARSET | mac charset | MAC_ROMAN | MAC_ROMAN | (G)/(V) | - |\n"
+"| CNID_METAD_RUN | - | yes | - | - | netatalk(8) で制御 |\n"
+"| AFPD_RUN | - | yes | - | - | netatalk(8) で制御 |\n"
+"| AFPD_MAX_CLIENTS | max connections | 20 | 200 | (G) | - |\n"
+"| AFPD_UAMLIST | uam list | uams_dhx.so,uams_dhx2.so | uams_dhx2.so | (G) | - |\n"
+"| AFPD_GUEST | guest account | nobody | nobody | (G) | - |\n"
+"| CNID_CONFIG | log level | log_note | cnid:note | (G) | - |\n"
+"| CNID_CONFIG | log file | - | - | (G) | - |\n"
+"| ATALKD_RUN | - | no | - | - | 独自起動スクリプトで制御 |\n"
+"| PAPD_RUN | - | no | - | - | 独自起動スクリプトで制御 |\n"
+"| TIMELORD_RUN | - | no | - | - | 独自起動スクリプトで制御 |\n"
+"| A2BOOT_RUN | - | no | - | - | 独自起動スクリプトで制御 |\n"
+"| ATALK_BGROUND | - | no | - | - | 廃止 |\n"
+"| ATALK_ZONE | ddp zone | - | - | (G) | 4.0.0で復活 |\n"
+
+#. type: Plain text
+#: manual/Upgrading.md:289
+msgid "Mappings from afpd.conf to afp.conf"
+msgstr "afpd.conf から afp.conf への対応表"
+
+#. type: Plain text
+#: manual/Upgrading.md:353
+#, no-wrap
+msgid ""
+"| Old afpd.conf      | New afp.conf    | Old Default Value        | New Default Value        | Section | Remarks                              |\n"
+"|--------------------|-----------------|--------------------------|--------------------------|---------|--------------------------------------|\n"
+"| - or \"server name\" | server name     | -                        | -                        | (G)     | new in 4.2.0; default is *hostname*    |\n"
+"| -uamlist           | uam list        | uams_dhx.so,uams_dhx2.so | uams_dhx2.so             | (G)     | -                                    |\n"
+"| -nozeroconf        | zeroconf        | -                        | yes (if supported)       | (G)     | -                                    |\n"
+"| -advertise_ssh     | advertise ssh   | -                        | no                       | (G)     | -                                    |\n"
+"| -[no]savepassword  | save password   | -savepassword            | yes                      | (G)     | -                                    |\n"
+"| -[no]setpassword   | set password    | -nosetpassword           | no                       | (G)     | -                                    |\n"
+"| -client_polling    | client polling  | -                        | no                       | (G)     | -                                    |\n"
+"| -hostname          | hostname        | -                        | -                        | (G)     | use gethostname() by default         |\n"
+"| -loginmesg         | login message   | -                        | -                        | (G)/(V) | -                                    |\n"
+"| -guestname         | guest account   | nobody                   | nobody                   | (G)     | -                                    |\n"
+"| -passwdfile        | passwd file     | afppasswd                | afppasswd                | (G)     | -                                    |\n"
+"| -passwdminlen      | passwd minlen   | -                        | -                        | (G)     | -                                    |\n"
+"| -tickleval         | tickleval       | 30                       | 30                       | (G)     | -                                    |\n"
+"| -timeout           | timeout         | 4                        | 4                        | (G)     | -                                    |\n"
+"| -sleep             | sleep time      | 10                       | 10                       | (G)     | -                                    |\n"
+"| -dsireadbuf        | dsireadbuf      | 12                       | 12                       | (G)     | -                                    |\n"
+"| -server_quantum    | server quantum  | 303840                   | 1048576                  | (G)     | -                                    |\n"
+"| -volnamelen        | volnamelen      | 80                       | 80                       | (G)     | -                                    |\n"
+"| -setuplog          | log level       | default log_note         | default:note             | (G)     | -                                    |\n"
+"| -setuplog          | log file        | -                        | -                        | (G)     | -                                    |\n"
+"| -admingroup        | admingroup      | -                        | -                        | (G)     | -                                    |\n"
+"| -k5service         | k5 service      | -                        | -                        | (G)     | -                                    |\n"
+"| -k5realm           | k5 realm        | -                        | -                        | (G)     | -                                    |\n"
+"| -k5keytab          | k5 keytab       | -                        | -                        | (G)     | -                                    |\n"
+"| -uampath           | uam path        | etc/netatalk/uams        | lib/netatalk             | (G)     | moved to $libdir                     |\n"
+"| -ipaddr            | afp listen      | -                        | -                        | (G)     | -                                    |\n"
+"| -cnidserver        | cnid server     | localhost:4700           | localhost:4700           | (G)/(V) | -                                    |\n"
+"| -port              | port            | 548                      | 548                      | (G)     | -                                    |\n"
+"| -signature         | signature       | auto                     | -                        | (G)     | -                                    |\n"
+"| -fqdn              | fqdn            | -                        | -                        | (G)     | -                                    |\n"
+"| -unixcodepage      | unix charset    | LOCALE                   | UTF8                     | (G)     | -                                    |\n"
+"| -maccodepage       | mac charset     | MAC_ROMAN                | MAC_ROMAN                | (G)/(V) | -                                    |\n"
+"| -closevol          | close vol       | -                        | no                       | (G)     | -                                    |\n"
+"| -ntdomain          | nt domain       | -                        | -                        | (G)     | -                                    |\n"
+"| -ntseparator       | nt separator    | -                        | -                        | (G)     | -                                    |\n"
+"| -dircachesize      | dircache size   | 8192                     | 65536                    | (G)     | -                                    |\n"
+"| -tcpsndbuf         | tcpsndbuf       | -                        | -                        | (G)     | OS default                           |\n"
+"| -tcprcvbuf         | tcprcvbuf       | -                        | -                        | (G)     | OS default                           |\n"
+"| -fcelistener       | fce listener    | -                        | -                        | (G)     | -                                    |\n"
+"| -fcecoalesce       | fce coalesce    | -                        | -                        | (G)     | -                                    |\n"
+"| -fceevents         | fce events      | -                        | -                        | (G)     | -                                    |\n"
+"| -fceholdfmod       | fce holdfmod    | 60                       | 60                       | (G)     | -                                    |\n"
+"| -mimicmodel        | mimic model     | -                        | -                        | (G)     | -                                    |\n"
+"| -adminauthuser     | -               | -                        | -                        | (G)     | removed in 4.5.0                     |\n"
+"| -noacl2maccess     | map acls        | -                        | rights                   | (G)     | -                                    |\n"
+"| -[no]tcp           | -               | -tcp                     | -                        | -       | TCP transport layer is always active |\n"
+"| -[no]ddp           | appletalk       | -ddp                     | no                       | (G)     | introduced in 4.0.0                  |\n"
+"| -[no]transall      | -               | -transall                | -                        | -       | TCP transport layer is always active |\n"
+"| -nodebug           | -               | -                        | -                        | -       | obsolete                             |\n"
+"| -[no]slp           | -               | -noslp                   | -                        | -       | SLP support is obsoleted             |\n"
+"| -[no]uservolfirst  | -               | -nouservolfirst          | -                        | -       | uservol is obsoleted                 |\n"
+"| -[no]uservol       | -               | -uservol                 | -                        | -       | uservol is obsoleted                 |\n"
+"| -proxy             | -               | -                        | -                        | -       | obsolete                             |\n"
+"| -defaultvol        | -               | AppleVolumes.default     | -                        | -       | afp.conf only                        |\n"
+"| -systemvol         | -               | AppleVolumes.system      | -                        | -       | extmap.conf only                     |\n"
+"| -loginmaxfail      | -               | -                        | -                        | -       | obsolete                             |\n"
+"| -unsetuplog        | -               | -                        | -                        | -       | obsolete                             |\n"
+"| -authprintdir      | -               | -                        | -                        | -       | CAP style auth is obsoleted          |\n"
+"| -ddpaddr           | ddp address     | 0.0                      | 0.0                      | (G)     | introduced in 4.0.0                  |\n"
+"| -[no]icon          | legacy icon     | -noicon                  | -                        | (G)/(V) | introduced in 4.0.2                  |\n"
+"| -keepsessions      | -               | -                        | -                        | -       | obsolete; Use kill -HUP              |\n"
+msgstr ""
+"| 旧 afpd.conf | 新 afp.conf | 旧デフォルト値 | 新デフォルト値 | セクション | 詳細 |\n"
+"|----|----|----|----|----|----|\n"
+"| - あるいは“サーバー名”) | hostname | - | - | (G) | 4.2.0で新規追加、デフォルトでは*hostname*を使用 |\n"
+"| -uamlist | uam list | uams_dhx.so,uams_dhx2.so | uams_dhx2.so | (G) | - |\n"
+"| -nozeroconf | zeroconf | - | （サポートされていれば） yes | (G) | - |\n"
+"| -advertise_ssh | advertise ssh | - | no | (G) | - |\n"
+"| -[no]savepassword | save password | -savepassword | yes | (G) | - |\n"
+"| -[no]setpassword | set password | -nosetpassword | no | (G) | - |\n"
+"| -client_polling | client polling | - | no | (G) | - |\n"
+"| -hostname | hostname | - | - | (G) | デフォルトでは gethostname() を使用 |\n"
+"| -loginmesg | login message | - | - | (G)/(V) | - |\n"
+"| -guestname | guest account | nobody | nobody | (G) | - |\n"
+"| -passwdfile | passwd file | afppasswd | afppasswd | (G) | - |\n"
+"| -passwdminlen | passwd minlen | - | - | (G) | - |\n"
+"| -tickleval | tickleval | 30 | 30 | (G) | - |\n"
+"| -timeout | timeout | 4 | 4 | (G) | - |\n"
+"| -sleep | sleep time | 10 | 10 | (G) | - |\n"
+"| -dsireadbuf | dsireadbuf | 12 | 12 | (G) | - |\n"
+"| -server_quantum | server quantum | 303840 | 1048576 | (G) | - |\n"
+"| -volnamelen | volnamelen | 80 | 80 | (G) | - |\n"
+"| -setuplog | log level | default log_note | default:note | (G) | - |\n"
+"| -setuplog | log file | - | - | (G) | - |\n"
+"| -admingroup | admingroup | - | - | (G) | - |\n"
+"| -k5service | k5 service | - | - | (G) | - |\n"
+"| -k5realm | k5 realm | - | - | (G) | - |\n"
+"| -k5keytab | k5 keytab | - | - | (G) | - |\n"
+"| -uampath | uam path | etc/netatalk/uams | lib/netatalk | (G) | 厳密には $libdir に移動 |\n"
+"| -ipaddr | afp listen | - | - | (G) | - |\n"
+"| -cnidserver | cnid server | localhost:4700 | localhost:4700 | (G)/(V) | - |\n"
+"| -port | port | 548 | 548 | (G) | - |\n"
+"| -signature | signature | auto | - | (G) | - |\n"
+"| -fqdn | fqdn | - | - | (G) | - |\n"
+"| -unixcodepage | unix charset | LOCALE | UTF8 | (G) | - |\n"
+"| -maccodepage | mac charset | MAC_ROMAN | MAC_ROMAN | (G)/(V) | - |\n"
+"| -closevol | close vol | - | no | (G) | - |\n"
+"| -ntdomain | nt domain | - | - | (G) | - |\n"
+"| -ntseparator | nt separator | - | - | (G) | - |\n"
+"| -dircachesize | dircache size | 8192 | 65536 | (G) | - |\n"
+"| -tcpsndbuf | tcpsndbuf | - | - | (G) | OS のデフォルト |\n"
+"| -tcprcvbuf | tcprcvbuf | - | - | (G) | OS のデフォルト |\n"
+"| -fcelistener | fce listener | - | - | (G) | - |\n"
+"| -fcecoalesce | fce coalesce | - | - | (G) | - |\n"
+"| -fceevents | fce events | - | - | (G) | - |\n"
+"| -fceholdfmod | fce holdfmod | 60 | 60 | (G) | - |\n"
+"| -mimicmodel | mimic model | - | - | (G) | - |\n"
+"| -adminauthuser | - | - | - | (G) | 4.5.0で廃止 |\n"
+"| -noacl2maccess | map acls | - | rights | (G) | - |\n"
+"| -[no]tcp | - | -tcp | - | - | 常に TCP を有効 |\n"
+"| -[no]ddp | appletalk | -ddp | no | (G) | 4.0.0で復活 |\n"
+"| -[no]transall | - | -transall | - | - | 常に TCP を有効 |\n"
+"| -nodebug | - | - | - | - | 廃止 |\n"
+"| -[no]slp | - | -noslp | - | - | SLP サポートが廃止 |\n"
+"| -[no]uservolfirst | - | -nouservolfirst | - | - | uservol が廃止 |\n"
+"| -[no]uservol | - | -uservol | - | - | uservol が廃止 |\n"
+"| -proxy | - | - | - | - | 廃止 |\n"
+"| -defaultvol | - | AppleVolumes.default | - | - | afp.conf のみ |\n"
+"| -systemvol | - | AppleVolumes.system | - | - | extmap.conf のみ |\n"
+"| -loginmaxfail | - | - | - | - | 廃止 |\n"
+"| -unsetuplog | - | - | - | - | 廃止 |\n"
+"| -authprintdir | - | - | - | - | CAP スタイル認証印刷が廃止 |\n"
+"| -ddpaddr | ddp address | 0.0 | 0.0 | (G) | 4.0.0で復活 |\n"
+"| -[no]icon | legacy icon | -noicon | - | (G)/(V) | 4.0.2で復活 |\n"
+"| -keepsessions | - | - | - | - | 廃止。kill -HUP を使用 |\n"
+
+#. type: Plain text
+#: manual/Upgrading.md:355
+msgid "Mappings from afp_ldap.conf to afp.conf"
+msgstr "afp_ldap.conf から afp.conf への対応表"
+
+#. type: Plain text
+#: manual/Upgrading.md:370
+#, no-wrap
+msgid ""
+"| Old afp_ldap.conf | New afp.conf     | Old Default Value | New Default Value | Section | Remarks |\n"
+"|-------------------|------------------|-------------------|-------------------|---------|---------|\n"
+"| ldap_server       | ldap server      | -                 | -                 | (G)     | -       |\n"
+"| ldap_auth_method  | ldap auth method | -                 | -                 | (G)     | -       |\n"
+"| ldap_auth_dn      | ldap auth dn     | -                 | -                 | (G)     | -       |\n"
+"| ldap_auth_pw      | ldap auth pw     | -                 | -                 | (G)     | -       |\n"
+"| ldap_userbase     | ldap userbase    | -                 | -                 | (G)     | -       |\n"
+"| ldap_userscope    | ldap userscope   | -                 | -                 | (G)     | -       |\n"
+"| ldap_groupbase    | ldap groupbase   | -                 | -                 | (G)     | -       |\n"
+"| ldap_groupscope   | ldap groupscope  | -                 | -                 | (G)     | -       |\n"
+"| ldap_uuid_attr    | ldap uuid attr   | -                 | -                 | (G)     | -       |\n"
+"| ldap_uuid_string  | ldap uuid string | -                 | -                 | (G)     | -       |\n"
+"| ldap_name_attr    | ldap name attr   | -                 | -                 | (G)     | -       |\n"
+"| ldap_group_attr   | ldap group attr  | -                 | -                 | (G)     | -       |\n"
+msgstr ""
+"| 旧 afp_ldap.conf | 新 afp.conf | 旧デフォルト値 | 新デフォルト値 | セクション | 詳細 |\n"
+"|----|----|----|----|----|----|\n"
+"| ldap_server | ldap server | - | - | (G) | - |\n"
+"| ldap_auth_method | ldap auth method | - | - | (G) | - |\n"
+"| ldap_auth_dn | ldap auth dn | - | - | (G) | - |\n"
+"| ldap_auth_pw | ldap auth pw | - | - | (G) | - |\n"
+"| ldap_userbase | ldap userbase | - | - | (G) | - |\n"
+"| ldap_userscope | ldap userscope | - | - | (G) | - |\n"
+"| ldap_groupbase | ldap groupbase | - | - | (G) | - |\n"
+"| ldap_groupscope | ldap groupscope | - | - | (G) | - |\n"
+"| ldap_uuid_attr | ldap uuid attr | - | - | (G) | - |\n"
+"| ldap_uuid_string | ldap uuid string | - | - | (G) | - |\n"
+"| ldap_name_attr | ldap name attr | - | - | (G) | - |\n"
+"| ldap_group_attr | ldap group attr | - | - | (G) | - |\n"
+
+#. type: Plain text
+#: manual/Upgrading.md:372
+msgid "Mappings from AppleVolumes.\\* to afp.conf"
+msgstr "AppleVolumes.\\* から afp.conf への対応表"
+
+#. type: Plain text
+#: manual/Upgrading.md:430
+#, no-wrap
+msgid ""
+"| Old AppleVolumes.\\*         | New afp.conf       | Old Default Value     | New Default Value | Section | Remarks                          |\n"
+"|----------------------------|--------------------|-----------------------|-------------------|---------|----------------------------------|\n"
+"| (leading-dot lines)        | -                  | -                     | -                 | -       | moved to extmap.conf             |\n"
+"| :DEFAULT:                  | -                  | options:upriv,usedots | -                 | -       | use *vol preset*                   |\n"
+"| 1st field (\"~\")            | -                  | -                     | -                 | -       | use [Homes] section              |\n"
+"| 1st field (\"/path\")        | path               | -                     | -                 | (V)     | -                                |\n"
+"| 2nd field                  | volume name        | -                     | *section name*      | (V)     | introduced in 4.2.0              |\n"
+"| allow:                     | valid users        | -                     | -                 | (V)     | -                                |\n"
+"| deny:                      | invalid users      | -                     | -                 | (V)     | -                                |\n"
+"| rwlist:                    | rwlist             | -                     | -                 | (V)     | -                                |\n"
+"| rolist:                    | rolist             | -                     | -                 | (V)     | -                                |\n"
+"| volcharset:                | vol charset        | UTF8                  | *unix charset*      | (G)/(V) | -                                |\n"
+"| maccharset:                | mac charset        | MAC_ROMAN             | MAC_ROMAN         | (G)/(V) | -                                |\n"
+"| veto:                      | veto files         | -                     | -                 | (V)     | -                                |\n"
+"| cnidscheme:                | cnid scheme        | dbd                   | sqlite\\*           | (G)/(V) | \\* may vary per installation      |\n"
+"| casefold:                  | casefold           | -                     | -                 | (V)     | -                                |\n"
+"| adouble:                   | -                  | v2                    | -                 | -       | removed in 4.2.0                 |\n"
+"| cnidserver:                | cnid server        | localhost:4700        | localhost:4700    | (G)/(V) | -                                |\n"
+"| dbpath:                    | vol dbpath         | (volume directory)    | var/netatalk/CNID | (G)     | moved to $localstatedir          |\n"
+"| umask:                     | umask              | 0000                  | 0000              | (V)     | -                                |\n"
+"| dperm:                     | directory perm     | 0000                  | 0000              | (V)     | -                                |\n"
+"| fperm:                     | file perm          | 0000                  | 0000              | (V)     | -                                |\n"
+"| password:                  | password           | -                     | -                 | (V)     | -                                |\n"
+"| root_preexec:              | -                  | -                     | -                 | -       | removed in 4.1.0                 |\n"
+"| preexec:                   | preexec            | -                     | -                 | (V)     | -                                |\n"
+"| postexec:                  | postexec           | -                     | -                 | (V)     | -                                |\n"
+"| allowed_hosts:             | hosts allow        | -                     | -                 | (V)     | -                                |\n"
+"| denied_hosts:              | hosts deny         | -                     | -                 | (V)     | -                                |\n"
+"| ea:                        | ea                 | auto                  | *auto detection*    | (V)     | leave empty for auto detection   |\n"
+"| volsizelimit:              | vol size limit     | -                     | -                 | (V)     | -                                |\n"
+"| perm:                      | -                  | -                     | -                 | -       | Use *directory perm* and *file perm* |\n"
+"| forceuid:                  | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| forcegid:                  | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:ro                 | read only          | -                     | no                | (V)     | -                                |\n"
+"| options:invisibledots      | invisible dots     | -                     | no                | (V)     | -                                |\n"
+"| options:nostat             | stat vol           | -                     | yes               | (V)     | -                                |\n"
+"| options:preexec_close      | preexec close      | -                     | no                | (V)     | -                                |\n"
+"| options:root_preexec_close | -                  | -                     | -                 | -       | removed in 4.1.0                 |\n"
+"| options:upriv              | unix priv          | -                     | yes               | (V)     | -                                |\n"
+"| options:nodev              | cnid dev           | -                     | yes               | (V)     | -                                |\n"
+"| options:illegalseq         | illegal seq        | -                     | no                | (V)     | -                                |\n"
+"| options:tm                 | time machine       | -                     | no                | (V)     | -                                |\n"
+"| options:searchdb           | search db          | -                     | no                | (V)     | -                                |\n"
+"| options:nonetids           | network ids        | -                     | yes               | (V)     | -                                |\n"
+"| options:noacls             | acls               | -                     | yes               | (V)     | -                                |\n"
+"| options:followsymlinks     | follow symlinks    | -                     | no                | (V)     | -                                |\n"
+"| options:nohex              | -                  | -                     | -                 | -       | auto-convert from \":2f\" to \":\"   |\n"
+"| options:usedots            | -                  | -                     | -                 | -       | auto-convert from \":2e\" to \".\"   |\n"
+"| options:nofileid           | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:prodos             | prodos             | -                     | no                | (V)     | introduced in 4.0.0              |\n"
+"| options:mswindows          | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:crlf               | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:noadouble          | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:limitsize          | legacy volume size | -                     | no                | (V)     | introduced in 4.0.0              |\n"
+"| options:dropbox            | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:dropkludge         | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:nocnidcache        | -                  | -                     | -                 | -       | obsolete                         |\n"
+"| options:caseinsensitive    | -                  | -                     | -                 | -       | obsolete                         |\n"
+msgstr ""
+"| 旧 AppleVolumes.\\* | 新 afp.conf | 旧デフォルト値 | 新デフォルト値 | セクション | 詳細 |\n"
+"|----|----|----|----|----|----|\n"
+"| （ピリオドで始まる行） | - | - | - | - | extmap.conf で使用する |\n"
+"| :DEFAULT: | - | options:upriv,usedots | - | - | \"vol preset\" を使用する |\n"
+"| 一番目のフィールド (\"~\") | - | - | - | - | [Homes] セクションを使用する |\n"
+"| 一番目のフィールド (\"/path\") | path | - | - | (V) | - |\n"
+"| 二番目のフィールド | volume name | - | セクション名を使用する | (V) | 4.2.0で追加 |\n"
+"| allow: | valid users | - | - | (V) | - |\n"
+"| deny: | invalid users | - | - | (V) | - |\n"
+"| rwlist: | rwlist | - | - | (V) | - |\n"
+"| rolist: | rolist | - | - | (V) | - |\n"
+"| volcharset: | vol charset | UTF8 | *unix charset* を使用する | (G)/(V) | - |\n"
+"| maccharset: | mac charset | MAC_ROMAN | MAC_ROMAN | (G)/(V) | - |\n"
+"| veto: | veto files | - | - | (V) | - |\n"
+"| cnidscheme: | cnid scheme | dbd | sqlite\\* | (G)/(V) | \\* インストール環境によって異なる場合がある |\n"
+"| casefold: | casefold | - | - | (V) | - |\n"
+"| adouble: | appledouble | v2 | ea | (V) | 4.2.0で廃止 |\n"
+"| cnidserver: | cnid server | localhost:4700 | localhost:4700 | (G)/(V) | - |\n"
+"| dbpath: | vol dbpath | （ボリュームディレクトリ） | $prefix/var/netatalk/CNID | (G) | 厳密には $localstatedir に移動 |\n"
+"| umask: | umask | 0000 | 0000 | (V) | - |\n"
+"| dperm: | directory perm | 0000 | 0000 | (V) | - |\n"
+"| fperm: | file perm | 0000 | 0000 | (V) | - |\n"
+"| password: | password | - | - | (V) | - |\n"
+"| root_preexec: | - | - | - |  | 4.1.0で廃止 |\n"
+"| preexec: | preexec | - | - | (V) | - |\n"
+"| root_postexec: | - | - | - | - | 4.1.0で廃止 |\n"
+"| postexec: | postexec | - | - | (V) | - |\n"
+"| allowed_hosts: | hosts allow | - | - | (V) | - |\n"
+"| denied_hosts: | hosts deny | - | - | (V) | - |\n"
+"| ea: | ea | auto | 自動検出 | (V) | 空白のママにすると自動検出される |\n"
+"| volsizelimit: | vol size limit | - | - | (V) | 4.0.0で復活 |\n"
+"| perm: | - | - | - | - | *directory perm* 及び *file perm* を使用する |\n"
+"| forceuid: | - | - | - | - | 廃止 |\n"
+"| forcegid: | - | - | - | - | 廃止 |\n"
+"| options:ro | read only | - | no | (V) | - |\n"
+"| options:invisibledots | invisible dots | - | no | (V) | - |\n"
+"| options:nostat | stat vol | - | yes | (V) | - |\n"
+"| options:preexec_close | preexec close | - | no | (V) | - |\n"
+"| options:root_preexec_close | - | - | - | - | 4.1.0で廃止 |\n"
+"| options:upriv | unix priv | - | yes | (V) | - |\n"
+"| options:nodev | cnid dev | - | yes | (V) | - |\n"
+"| options:illegalseq | illegal seq | - | no | (V) | - |\n"
+"| options:tm | time machine | - | no | (V) | - |\n"
+"| options:searchdb | search db | - | no | (V) | - |\n"
+"| options:nonetids | network ids | - | yes | (V) | - |\n"
+"| options:noacls | acls | - | yes | (V) | - |\n"
+"| options:followsymlinks | follow symlinks | - | no | (V) | - |\n"
+"| options:nohex | - | - | - | - | \":2f\" は \":\" に自動変換される |\n"
+"| options:usedots | - | - | - | - | \":2e\" は \".\" に自動変換される |\n"
+"| options:nofileid | - | - | - | - | 廃止 |\n"
+"| options:prodos | prodos | - | no | (V) | 4.0.0で復活 |\n"
+"| options:mswindows | - | - | - | - | 廃止 |\n"
+"| options:crlf | - | - | - | - | 廃止 |\n"
+"| options:noadouble | - | - | - | - | 廃止 |\n"
+"| options:limitsize | legacy volume size | - | no | (V) | 4.0.0で復活 |\n"
+"| options:dropbox | - | - | - | - | 廃止 |\n"
+"| options:dropkludge | - | - | - | - | 廃止 |\n"
+"| options:nocnidcache | - | - | - | - | 廃止 |\n"
+"| options:caseinsensitive | - | - | - | - | 廃止 |\n"

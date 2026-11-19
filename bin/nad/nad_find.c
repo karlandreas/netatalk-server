@@ -1,0 +1,330 @@
+/*
+   Copyright (c) 2010 Frank Lahm <franklahm@gmail.com>
+
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2 of the License, or
+   (at your option) any later version.
+
+   This program is distributed in the hope that it will be useful,
+   but WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+   GNU General Public License for more details.
+*/
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif /* HAVE_CONFIG_H */
+
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <dirent.h>
+
+#include <bstrlib.h>
+
+#include <atalk/adouble.h>
+#include <atalk/cnid_bdb_private.h>
+#include <atalk/cnid.h>
+#include <atalk/directory.h>
+#include <atalk/unicode.h>
+#include <atalk/util.h>
+
+#include "nad.h"
+
+
+
+static void usage_find(void)
+{
+    printf(
+        "Usage: nad find [-v VOLUME_PATH] NAME\n\n"
+        "The find utility searches for files and directories by name\n"
+        "in an AFP volume's CNID database.\n\n"
+        "The options are as follows:\n\n"
+        "   -v   Use VOLUME_PATH as the volume to search rather than\n"
+        "        the current working directory.\n"
+    );
+}
+
+static int filesystem_find(const char *path, const char *needle, int *found)
+{
+    struct stat st;
+    const char *base;
+
+    if (lstat(path, &st) != 0) {
+        NAD_INFO("%s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+
+    if (strstr(base, needle) != NULL) {
+        printf("%s\n", path);
+        *found = 1;
+    }
+
+    if (!S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+
+    DIR *dir = opendir(path);
+
+    if (dir == NULL) {
+        NAD_INFO("%s: %s", path, strerror(errno));
+        return -1;
+    }
+
+    struct dirent *ent;
+
+    while ((ent = readdir(dir)) != NULL) {
+        char child[MAXPATHLEN + 1];
+
+        if (DIR_DOT_OR_DOTDOT(ent->d_name)) {
+            continue;
+        }
+
+        if (snprintf(child, sizeof(child), "%s/%s", path, ent->d_name)
+                >= (int)sizeof(child)) {
+            NAD_INFO("%s/%s: name too long", path, ent->d_name);
+            closedir(dir);
+            return -1;
+        }
+
+        if (filesystem_find(child, needle, found) != 0) {
+            closedir(dir);
+            return -1;
+        }
+    }
+
+    closedir(dir);
+    return 0;
+}
+
+/*!
+ * @brief Push a bstring to the end of a list
+ */
+int bstr_list_push(struct bstrList *sl, bstring bs)
+{
+    if (sl->qty == sl->mlen && bstrListAlloc(sl, sl->qty + 1) != BSTR_OK) {
+        return BSTR_ERR;
+    }
+
+    sl->entry[sl->qty] = bs;
+    sl->qty++;
+    return BSTR_OK;
+}
+
+/*!
+ * @brief Create an empty list with preallocated storage for at least 'min' members
+ */
+struct bstrList *bstr_list_create_min(int min)
+{
+    struct bstrList *sl = NULL;
+
+    if ((sl = bstrListCreate()) == NULL) {
+        return NULL;
+    }
+
+    if ((bstrListAlloc(sl, min)) != BSTR_OK) {
+        bstrListDestroy(sl);
+        return NULL;
+    }
+
+    return sl;
+}
+
+/*!
+ * @brief Inverse bjoin
+ */
+bstring bjoin_inv(const struct bstrList *bl, const bstring sep)
+{
+    bstring b;
+    int i, j, c, v;
+
+    if (bl == NULL || bl->qty < 0) {
+        return NULL;
+    }
+
+    if (sep != NULL && (sep->slen < 0 || sep->data == NULL)) {
+        return NULL;
+    }
+
+    for (i = 0, c = 1; i < bl->qty; i++) {
+        v = bl->entry[i]->slen;
+
+        if (v < 0) {
+            /* Invalid input */
+            return NULL;
+        }
+
+        c += v;
+
+        if (c < 0) {
+            /* Wrap around ?? */
+            return NULL;
+        }
+    }
+
+    if (sep != NULL) {
+        c += (bl->qty - 1) * sep->slen;
+    }
+
+    b = (bstring) malloc(sizeof(struct tagbstring));
+
+    if (NULL == b) {
+        return NULL;    /* Out of memory */
+    }
+
+    b->data = (unsigned char *) malloc(c);
+
+    if (b->data == NULL) {
+        free(b);
+        return NULL;
+    }
+
+    b->mlen = c;
+    b->slen = c - 1;
+
+    for (i = bl->qty - 1, c = 0, j = 0; i >= 0; i--, j++) {
+        if (j > 0 && sep != NULL) {
+            memcpy(b->data + c, sep->data, sep->slen);
+            c += sep->slen;
+        }
+
+        v = bl->entry[i]->slen;
+        memcpy(b->data + c, bl->entry[i]->data, v);
+        c += v;
+    }
+
+    b->data[c] = (unsigned char) '\0';
+    return b;
+}
+
+int nad_find(int argc, char **argv, AFPObj *obj)
+{
+    int c, ret;
+    afpvol_t vol;
+    char *srchvol = strdup(getcwdpath());
+
+    while ((c = getopt(argc - 1, &argv[1], ":v:")) != -1) {
+        switch (c) {
+        case 'v':
+            free((void *)srchvol);
+            srchvol = strdup(optarg);
+            break;
+
+        default:
+            usage_find();
+            free((void *)srchvol);
+            exit(1);
+        }
+    }
+
+    optind++;
+
+    if ((argc - optind) != 1) {
+        usage_find();
+        free((void *)srchvol);
+        exit(1);
+    }
+
+    set_signal();
+    cnid_init();
+
+    if (openvol_optional(obj, srchvol, &vol) != 0) {
+        free((void *)srchvol);
+        return 1;
+    }
+
+    if (vol.vol->v_path == NULL) {
+        int found = 0;
+        ret = filesystem_find(srchvol, argv[optind], &found) == 0 && found ? 0 : 1;
+        closevol(&vol);
+        free((void *)srchvol);
+        return ret;
+    }
+
+    free((void *)srchvol);
+    uint16_t flags = CONV_TOLOWER;
+    char namebuf[MAXPATHLEN + 1];
+
+    if (convert_charset(CH_UNIX,
+                        CH_UNIX,
+                        vol.vol->v_maccharset,
+                        argv[optind],
+                        strlen(argv[optind]),
+                        namebuf,
+                        MAXPATHLEN,
+                        &flags) == (size_t) -1) {
+        NAD_FATAL("conversion error");
+    }
+
+    int count;
+    /* Must be >= CNID_FIND_MIN_BUFLEN; see libatalk/cnid/cnid.c. */
+    char resbuf[DBD_MAX_SRCH_RSLTS * sizeof(cnid_t)];
+
+    if ((count = cnid_find(vol.vol->v_cdb,
+                           namebuf,
+                           strlen(namebuf),
+                           resbuf,
+                           sizeof(resbuf),
+                           NULL)) < 1) {
+        ret = 1;
+    } else {
+        ret = 0;
+        cnid_t cnid;
+        const char *bufp = resbuf;
+        bstring sep = bfromcstr("/");
+
+        while (count--) {
+            memcpy(&cnid, bufp, sizeof(cnid_t));
+            bufp += sizeof(cnid_t);
+            bstring path = NULL;
+            bstring volpath = bfromcstr(vol.vol->v_path);
+            BSTRING_STRIP_SLASH(volpath)
+            char buffer[12 + MAXPATHLEN + 1];
+            int buflen = 12 + MAXPATHLEN + 1;
+            char *name;
+            cnid_t did = cnid;
+            struct bstrList *pathlist = bstr_list_create_min(32);
+
+            while (did != DIRDID_ROOT) {
+                if ((name = cnid_resolve(vol.vol->v_cdb, &did, buffer, buflen)) == NULL) {
+                    goto next;
+                }
+
+                if (bstr_list_push(pathlist, bfromcstr(name)) < 0) {
+                    NAD_FATAL("bstr_list_push failed for \"%s\"", name);
+                    bstrListDestroy(pathlist);
+                    bdestroy(volpath);
+                    return 1;
+                }
+            }
+
+            if (bstr_list_push(pathlist, volpath) < 0) {
+                NAD_FATAL("bstr_list_push failed for volume path");
+                bstrListDestroy(pathlist);
+                bdestroy(volpath);
+                return 1;
+            }
+
+            path = bjoin_inv(pathlist, sep);
+            printf("%s\n", cfrombstr(path));
+next:
+            bstrListDestroy(pathlist);
+            bdestroy(path);
+        }
+
+        bdestroy(sep);
+    }
+
+    closevol(&vol);
+    return ret;
+}

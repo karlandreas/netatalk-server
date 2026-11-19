@@ -1,0 +1,1180 @@
+/*
+  Copyright (c) 2010 Frank Lahm <franklahm@gmail.com>
+  Copyright (c) 2026 Andy Lemin (andylemin)
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation; either version 2 of the License, or
+  (at your option) any later version.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+*/
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif /* HAVE_CONFIG_H */
+
+#include <errno.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <signal.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+
+#include <atalk/adouble.h>
+#include <atalk/cnid.h>
+#include <atalk/directory.h>
+#include <atalk/dsi.h>
+#include <atalk/globals.h>
+#include <atalk/logger.h>
+#include <atalk/netatalk_conf.h>
+#include <atalk/queue.h>
+#include <atalk/unicode.h>
+#include <atalk/util.h>
+#include <atalk/volume.h>
+
+#ifdef WITH_SPOTLIGHT
+#include <talloc.h>
+
+#include <atalk/dalloc.h>
+#include <atalk/spotlight.h>
+
+#include "etc/spotlight/spotlight_private.h"
+#endif
+
+#include "afp_config.h"
+#include "afpfunc_helpers.h"
+#include "dircache.h"
+#include "directory.h"
+#include "file.h"
+#include "filedir.h"
+#include "fork.h"
+#include "hash.h"
+#include "subtests.h"
+#include "subtests_cnid.h"
+#include "subtests_conf.h"
+#include "subtests_lock.h"
+#include "subtests_pfd.h"
+#include "subtests_veto.h"
+#ifndef NO_DDP
+#include "subtests_atp.h"
+#endif /* NO_DDP */
+#include "test.h"
+#include "test_capabilities.h"
+#include "volume.h"
+
+unsigned char nologin = 0;
+static AFPObj obj, aspobj;
+/* args[2] is filled with an absolute path to test.conf at startup: opening a
+ * second volume triggers a load_afp_conf_vols() config reload, and by then afpd has
+ * fchdir()'d into a volume, so a relative "test.conf" would no longer resolve. */
+static char  confpath[MAXPATHLEN + 1];
+static char *args[] = {"test", "-F", confpath};
+int test_output_tap = 0;
+int test_case_num = 0;
+FILE *test_report_stream = NULL;
+
+static int utest_decompose_reserves_terminator(void)
+{
+    ucs2_t input[] = {0x01d5}; /* U with diaeresis and macron */
+    ucs2_t exact_fit[] = {0xa5a5, 0xa5a5, 0xa5a5};
+    ucs2_t sufficient[4] = {0, 0, 0, 0};
+    ucs2_t surrogate_input[] = {0xd800, 0xdc00};
+    ucs2_t surrogate_exact_fit[] = {0xa5a5, 0xa5a5};
+    ucs2_t surrogate_sufficient[3] = {0, 0, 0};
+    size_t outlen;
+    int saved_errno = errno;
+    int result = -1;
+    outlen = sizeof(exact_fit);
+    errno = 0;
+
+    if (decompose_w(input, sizeof(input), exact_fit, &outlen)
+            != (size_t) -1
+            || errno != E2BIG
+            || exact_fit[0] != 0xa5a5
+            || exact_fit[1] != 0xa5a5
+            || exact_fit[2] != 0xa5a5) {
+        goto done;
+    }
+
+    outlen = sizeof(sufficient);
+
+    if (decompose_w(input, sizeof(input), sufficient, &outlen) != 6
+            || sufficient[0] != 0x0055
+            || sufficient[1] != 0x0308
+            || sufficient[2] != 0x0304
+            || sufficient[3] != 0) {
+        goto done;
+    }
+
+    outlen = sizeof(surrogate_exact_fit);
+    errno = 0;
+
+    if (decompose_w(surrogate_input, sizeof(surrogate_input),
+                    surrogate_exact_fit, &outlen) != (size_t) -1
+            || errno != E2BIG
+            || surrogate_exact_fit[0] != 0xa5a5
+            || surrogate_exact_fit[1] != 0xa5a5) {
+        goto done;
+    }
+
+    outlen = sizeof(surrogate_sufficient);
+
+    if (decompose_w(surrogate_input, sizeof(surrogate_input),
+                    surrogate_sufficient, &outlen) != 4
+            || surrogate_sufficient[0] != 0xd800
+            || surrogate_sufficient[1] != 0xdc00
+            || surrogate_sufficient[2] != 0) {
+        goto done;
+    }
+
+    result = 0;
+done:
+    errno = saved_errno;
+    return result;
+}
+
+struct guarded_adouble {
+    struct adouble ad;
+    uint8_t guard[AD_DATASZ_MAX];
+};
+
+static int utest_fork_range_rejects_wrapped_read(void)
+{
+    if (fork_range_within(1, (off_t)INT64_MAX, 1024)) {
+        return 1;
+    }
+
+    if (!fork_range_within(1, 1023, 1024)) {
+        return 2;
+    }
+
+    if (fork_range_within(1, 1024, 1024)
+            || fork_range_within(1024, 1, 1024)
+            || fork_range_within(-1, 1, 1024)
+            || fork_range_within(0, -1, 1024)) {
+        return 3;
+    }
+
+    return 0;
+}
+
+_Static_assert(offsetof(struct guarded_adouble,
+                        guard) == sizeof(struct adouble),
+               "guard must immediately follow struct adouble");
+
+static int utest_ad_copy_header_valid_finderinfo(void)
+{
+    struct adouble src;
+    struct adouble dst;
+    char *src_finderinfo;
+    const char *dst_finderinfo;
+    ad_init_old(&src, AD_VERSION2, 0);
+    ad_init_old(&dst, AD_VERSION2, 0);
+
+    if (ad_init_offsets(&src) != 0 || ad_init_offsets(&dst) != 0) {
+        return 1;
+    }
+
+    src_finderinfo = ad_entry(&src, ADEID_FINDERI);
+
+    if (src_finderinfo == NULL) {
+        return 2;
+    }
+
+    memset(src_finderinfo, 'F', ADEDLEN_FINDERI);
+
+    if (ad_copy_header(&dst, &src) != 0) {
+        return 3;
+    }
+
+    dst_finderinfo = ad_entry(&dst, ADEID_FINDERI);
+
+    if (dst_finderinfo == NULL
+            || ad_getentrylen(&dst, ADEID_FINDERI) != ADEDLEN_FINDERI
+            || memcmp(dst_finderinfo, src_finderinfo, ADEDLEN_FINDERI) != 0) {
+        return 4;
+    }
+
+    return 0;
+}
+
+static int utest_ad_copy_header_bounds_finderinfo(void)
+{
+    static const uint8_t guard_byte = 0xa5;
+    struct adouble src;
+    struct guarded_adouble dst;
+    const uint32_t finderi_len = AD_DATASZ2 - 1;
+    int copy_ret;
+    ad_init_old(&src, AD_VERSION2, 0);
+    ad_init_old(&dst.ad, AD_VERSION2, 0);
+
+    if (ad_init_offsets(&src) != 0 || ad_init_offsets(&dst.ad) != 0) {
+        return 1;
+    }
+
+    memset(src.ad_data, 'A', src.valid_data_len);
+    ad_setentryoff(&src, ADEID_FINDERI, 1);
+    ad_setentrylen(&src, ADEID_FINDERI, finderi_len);
+    memset(dst.guard, guard_byte, sizeof(dst.guard));
+
+    /* Both operands pass the same ad_entry() checks used by
+     * ad_copy_header(): source against 740 bytes, destination against its old
+     * 32-byte length. */
+    if (ad_entry(&src, ADEID_FINDERI) == NULL
+            || ad_entry(&dst.ad, ADEID_FINDERI) == NULL) {
+        return 2;
+    }
+
+    copy_ret = ad_copy_header(&dst.ad, &src);
+
+    for (size_t i = 0; i < sizeof(dst.guard); i++) {
+        if (dst.guard[i] != guard_byte) {
+            return 3;
+        }
+    }
+
+    /* An oversized entry must be rejected without committing its length. */
+    if (copy_ret != -1) {
+        return 4;
+    }
+
+    if (ad_getentrylen(&dst.ad, ADEID_FINDERI) != ADEDLEN_FINDERI) {
+        return 5;
+    }
+
+    return 0;
+}
+
+/*!
+ * @brief A rejected entry leaves every earlier entry of the destination intact
+ *
+ * ADEID_NAME precedes ADEID_FINDERI, so the name is what a per-entry copy
+ * would already have committed when the oversized FinderInfo is refused.
+ */
+static int utest_ad_copy_header_rejects_before_writing(void)
+{
+    struct adouble src;
+    struct adouble dst;
+    const char *dst_name;
+    ad_init_old(&src, AD_VERSION2, 0);
+    ad_init_old(&dst, AD_VERSION2, 0);
+
+    if (ad_init_offsets(&src) != 0 || ad_init_offsets(&dst) != 0) {
+        return 1;
+    }
+
+    ad_setentrylen(&src, ADEID_NAME, 4);
+    memcpy(ad_entry(&src, ADEID_NAME), "NAME", 4);
+    memset(ad_entry(&src, ADEID_FINDERI), 'F', ADEDLEN_FINDERI);
+    ad_setentryoff(&src, ADEID_FINDERI, 1);
+    ad_setentrylen(&src, ADEID_FINDERI, AD_DATASZ2 - 1);
+
+    if (ad_copy_header(&dst, &src) != -1) {
+        return 2;
+    }
+
+    dst_name = dst.ad_data + ad_getentryoff(&dst, ADEID_NAME);
+
+    if (ad_getentrylen(&dst, ADEID_NAME) != 0
+            || memcmp(dst_name, "\0\0\0\0", 4) != 0) {
+        return 3;
+    }
+
+    return 0;
+}
+
+static int utest_ad_copy_header_skips_dfork(void)
+{
+    static const uint8_t guard_byte = 0xa5;
+    struct adouble src;
+    struct guarded_adouble dst;
+    int copy_ret;
+    ad_init_old(&src, AD_VERSION2, 0);
+    ad_init_old(&dst.ad, AD_VERSION2, 0);
+
+    if (ad_init_offsets(&src) != 0 || ad_init_offsets(&dst.ad) != 0) {
+        return 1;
+    }
+
+    /* Each entry fits by itself, but copying the source length at the
+     * destination offset would write 739 bytes beyond valid_data_len. */
+    memset(src.ad_data, 'D', src.valid_data_len);
+    ad_setentryoff(&src, ADEID_DFORK, 1);
+    ad_setentrylen(&src, ADEID_DFORK, AD_DATASZ2 - 1);
+    ad_setentryoff(&dst.ad, ADEID_DFORK, AD_DATASZ2 - 1);
+    ad_setentrylen(&dst.ad, ADEID_DFORK, 1);
+    memset(dst.guard, guard_byte, sizeof(dst.guard));
+    copy_ret = ad_copy_header(&dst.ad, &src);
+
+    if (copy_ret != 0) {
+        return 2;
+    }
+
+    for (size_t i = 0; i < sizeof(dst.guard); i++) {
+        if (dst.guard[i] != guard_byte) {
+            return 3;
+        }
+    }
+
+    /* Fork contents and their entry metadata are not header metadata. */
+    if (ad_getentryoff(&dst.ad, ADEID_DFORK) != AD_DATASZ2 - 1
+            || ad_getentrylen(&dst.ad, ADEID_DFORK) != 1) {
+        return 4;
+    }
+
+    return 0;
+}
+
+#ifdef WITH_SPOTLIGHT
+static uint64_t spotlight_test_get_le64(const char *buf, size_t offset)
+{
+    const uint8_t *p = (const uint8_t *)buf + offset;
+    return (uint64_t)p[0]
+           | ((uint64_t)p[1] << 8)
+           | ((uint64_t)p[2] << 16)
+           | ((uint64_t)p[3] << 24)
+           | ((uint64_t)p[4] << 32)
+           | ((uint64_t)p[5] << 40)
+           | ((uint64_t)p[6] << 48)
+           | ((uint64_t)p[7] << 56);
+}
+
+static int utest_spotlight_rejects_empty_long_cnids(void)
+{
+    char rpcbuf[DSI_DATASIZ - 64];
+    TALLOC_CTX *tmp = talloc_new(NULL);
+    DALLOC_CTX *packed = talloc_zero(tmp, DALLOC_CTX);
+    DALLOC_CTX *unpacked = talloc_zero(tmp, DALLOC_CTX);
+    sl_cnids_t *cnids = talloc_zero(packed, sl_cnids_t);
+    const uint16_t ca_unkn1 = 0x0fec;
+    const uint32_t ca_context = 0x5a17c0de;
+    uint64_t cnid = 0x1122334455667788;
+    uint64_t cnid_header;
+    int rpclen;
+    int result = 0;
+
+    if (tmp == NULL || packed == NULL || unpacked == NULL || cnids == NULL) {
+        goto cleanup;
+    }
+
+    cnids->ca_cnids = talloc_zero(cnids, DALLOC_CTX);
+
+    if (cnids->ca_cnids == NULL) {
+        goto cleanup;
+    }
+
+    cnids->ca_unkn1 = ca_unkn1;
+    cnids->ca_context = ca_context;
+    dalloc_add_copy(cnids->ca_cnids, &cnid, uint64_t);
+    dalloc_add(packed, cnids, sl_cnids_t);
+    rpclen = sl_pack(packed, rpcbuf);
+
+    if (rpclen < 0) {
+        goto cleanup;
+    }
+
+    cnid_header = ((uint64_t)ca_context << 32)
+                  | ((uint64_t)ca_unkn1 << 16) | 1;
+
+    for (size_t offset = 16;
+            offset + sizeof(uint64_t) <= (size_t)rpclen;
+            offset += sizeof(uint64_t)) {
+        if (spotlight_test_get_le64(rpcbuf, offset) != cnid_header) {
+            continue;
+        }
+
+        rpcbuf[offset] = 0;
+        rpcbuf[offset + 1] = 0;
+        result = sl_unpack_len(unpacked, rpcbuf, (size_t)rpclen);
+        break;
+    }
+
+cleanup:
+    talloc_free(tmp);
+    return result == -1 ? 0 : -1;
+}
+
+static int utest_spotlight_cnid_array_types(void)
+{
+    TALLOC_CTX *tmp = talloc_new(NULL);
+    slq_t *slq = talloc_zero(tmp, slq_t);
+    sl_array_t *items = talloc_zero(tmp, sl_array_t);
+    sl_bool_t bool_item = true;
+    uint64_t cnid1 = 9;
+    uint64_t cnid2 = 3;
+    int result = -1;
+
+    if (tmp == NULL || slq == NULL || items == NULL) {
+        goto cleanup;
+    }
+
+    dalloc_add_copy(items, &bool_item, sl_bool_t);
+
+    if (sl_createCNIDArray(slq, items) != -1
+            || slq->slq_cnids != NULL
+            || slq->slq_cnids_num != 0) {
+        goto cleanup;
+    }
+
+    talloc_free(items);
+    items = talloc_zero(tmp, sl_array_t);
+
+    if (items == NULL) {
+        goto cleanup;
+    }
+
+    dalloc_add_copy(items, &cnid1, uint64_t);
+    dalloc_add_copy(items, &cnid2, uint64_t);
+
+    if (sl_createCNIDArray(slq, items) != 0
+            || slq->slq_cnids == NULL
+            || slq->slq_cnids_num != 2
+            || slq->slq_cnids[0] != cnid2
+            || slq->slq_cnids[1] != cnid1) {
+        goto cleanup;
+    }
+
+    result = 0;
+cleanup:
+    talloc_free(tmp);
+    return result;
+}
+#endif
+
+static void dsi_test_header(uint8_t *block, uint8_t command,
+                            uint16_t request_id,
+                            uint32_t code_or_doff, uint32_t len)
+{
+    uint16_t request_id_be;
+    uint32_t code_or_doff_be;
+    uint32_t len_be;
+    uint32_t reserved_be;
+    memset(block, 0, DSI_BLOCKSIZ);
+    block[0] = DSIFL_REQUEST;
+    block[1] = command;
+    request_id_be = htons(request_id);
+    code_or_doff_be = htonl(code_or_doff);
+    len_be = htonl(len);
+    reserved_be = 0;
+    memcpy(block + 2, &request_id_be, sizeof(request_id_be));
+    memcpy(block + 4, &code_or_doff_be, sizeof(code_or_doff_be));
+    memcpy(block + 8, &len_be, sizeof(len_be));
+    memcpy(block + 12, &reserved_be, sizeof(reserved_be));
+}
+
+static int dsi_test_receive(uint8_t command, uint32_t code_or_doff,
+                            uint32_t len, const uint8_t *payload,
+                            size_t payload_len, uint32_t quantum, DSI *dsi)
+{
+    uint8_t block[DSI_BLOCKSIZ];
+    int fds[2];
+    ssize_t written;
+    memset(dsi, 0, sizeof(*dsi));
+    dsi->socket = -1;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        return -1;
+    }
+
+    dsi->socket = fds[1];
+    dsi->server_quantum = quantum;
+    dsi->commands = calloc(1, quantum);
+    dsi->buffer = calloc(1, quantum);
+
+    if (dsi->commands == NULL || dsi->buffer == NULL) {
+        close(fds[0]);
+        return -1;
+    }
+
+    dsi->start = dsi->buffer;
+    dsi->eof = dsi->buffer;
+    dsi->end = dsi->buffer + quantum;
+    dsi_test_header(block, command, 0x1234, code_or_doff, len);
+    written = write(fds[0], block, sizeof(block));
+
+    if (written != sizeof(block)) {
+        close(fds[0]);
+        return -1;
+    }
+
+    if (payload_len > 0) {
+        written = write(fds[0], payload, payload_len);
+
+        if (written != (ssize_t)payload_len) {
+            close(fds[0]);
+            return -1;
+        }
+    }
+
+    close(fds[0]);
+    return dsi_stream_receive(dsi);
+}
+
+static void dsi_test_cleanup(DSI *dsi)
+{
+    if (dsi->socket != -1) {
+        close(dsi->socket);
+    }
+
+    free(dsi->commands);
+    free(dsi->buffer);
+}
+
+/* dsi_len = quantum + doff is spec-legal: the quantum bounds write data,
+ * not the whole frame.  Only the header drives accept/reject, so the
+ * harness sends just doff payload bytes; data is consumed by dsi_write. */
+static int utest_dsi_receive_accepts_full_quantum_write(uint32_t doff)
+{
+    DSI dsi;
+    uint8_t cmd[DSI_WROFF_FPWRITEEXT];
+    int ret;
+    memset(cmd, 0, sizeof(cmd));
+    ret = dsi_test_receive(DSIFUNC_WRITE, doff, 4096 + doff, cmd, doff,
+                           4096, &dsi);
+    dsi_test_cleanup(&dsi);
+    return ret == DSIFUNC_WRITE ? 0 : -1;
+}
+
+/* One byte of data beyond the quantum is rejected. */
+static int utest_dsi_receive_rejects_overquantum_write(uint32_t doff)
+{
+    DSI dsi;
+    uint8_t cmd[DSI_WROFF_FPWRITEEXT];
+    int ret;
+    memset(cmd, 0, sizeof(cmd));
+    ret = dsi_test_receive(DSIFUNC_WRITE, doff, 4096 + doff + 1, cmd, doff,
+                           4096, &dsi);
+    dsi_test_cleanup(&dsi);
+    return ret == 0 ? 0 : -1;
+}
+
+/* doff outside {12, 20} is malformed; doff 0 maps to 12 (ASC 3.7). */
+static int utest_dsi_receive_validates_doff(void)
+{
+    DSI dsi;
+    uint8_t cmd[DSI_WROFF_FPWRITEEXT + 1];
+    int ret;
+    memset(cmd, 0, sizeof(cmd));
+    ret = dsi_test_receive(DSIFUNC_WRITE, 13, 64, cmd, 13, 4096, &dsi);
+    dsi_test_cleanup(&dsi);
+
+    if (ret != 0) {
+        return -1;
+    }
+
+    ret = dsi_test_receive(DSIFUNC_WRITE, 21, 64, cmd, 21, 4096, &dsi);
+    dsi_test_cleanup(&dsi);
+
+    if (ret != 0) {
+        return -1;
+    }
+
+    ret = dsi_test_receive(DSIFUNC_WRITE, 0, DSI_WROFF_FPWRITE + 8, cmd,
+                           DSI_WROFF_FPWRITE + 8, 4096, &dsi);
+    dsi_test_cleanup(&dsi);
+    return ret == DSIFUNC_WRITE ? 0 : -1;
+}
+
+/* Alignment search: grows to the smallest page multiple at or above the
+ * configured value meeting the fill threshold; growth bounded by 256
+ * KiB and DSI_SERVQUANT_MAX; never returns less than configured. */
+static int utest_dsi_align_quantum(void)
+{
+    static const uint32_t mss_cases[] = { 1448, 1460, 8948, 8960, 65483, 536 };
+    static const uint32_t quanta[] = { 0x100000, 0x400000, 0x100ABC };
+
+    for (size_t q = 0; q < sizeof(quanta) / sizeof(quanta[0]); q++) {
+        for (size_t m = 0; m < sizeof(mss_cases) / sizeof(mss_cases[0]); m++) {
+            uint32_t mss = mss_cases[m];
+            uint32_t configured = quanta[q];
+            uint32_t d = dsi_align_quantum(configured, mss);
+
+            if (d < configured || d > configured + DSI_QUANTUM_GROWTH_MAX
+                    || d % 4096 != 0 || d > DSI_SERVQUANT_MAX) {
+                return -1;
+            }
+        }
+    }
+
+    /* No usable MSS: page-align up only. */
+    if (dsi_align_quantum(0x100000, 0) != 0x100000) {
+        return -1;
+    }
+
+    if (dsi_align_quantum(0x100ABC, 0) != 0x101000) {
+        return -1;
+    }
+
+    /* MSS shaping not worthwhile (4 * mss >= quantum): page-align up. */
+    if (dsi_align_quantum(32768, 8960) != 32768) {
+        return -1;
+    }
+
+    /* Fill search: 36864 + 36 fills poorly at mss 8960; first hit is
+     * 53248 (53284 % 8960 = 8484 >= 7840). */
+    if (dsi_align_quantum(33000, 8960) != 53248) {
+        return -1;
+    }
+
+    /* Fill search: first hit above 32768 at mss 1448 is 49152
+     * (49188 % 1448 = 1404 >= 1267). */
+    if (dsi_align_quantum(32001, 1448) != 49152) {
+        return -1;
+    }
+
+    /* Values above the maximum cap to it; page-up must not wrap. */
+    if (dsi_align_quantum(0xFFFFFF00, 1448) != DSI_SERVQUANT_MAX) {
+        return -1;
+    }
+
+    if (dsi_align_quantum(DSI_SERVQUANT_MAX, 0) != DSI_SERVQUANT_MAX) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Read-ahead product clamp: the limit always wins, floored at 1. */
+static int utest_readbuf_clamp(void)
+{
+    if (netatalk_readbuf_clamp(32, 0x10000000, NETATALK_READBUF_LIMIT) != 4) {
+        return -1;
+    }
+
+    if (netatalk_readbuf_clamp(1024, 0x10000000, UINT64_MAX) != 1024) {
+        return -1;
+    }
+
+    if (netatalk_readbuf_clamp(32, 0x10000000, 0x10000000) != 1) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/* Buffered write payload must be handed off, not copied out.  eof - start
+ * == 64 holds because the peer closes before dsi_stream_receive, so one
+ * recv coalesces header and payload. */
+static int utest_dsi_writeinit_no_duplicate_copy(void)
+{
+    DSI dsi;
+    uint8_t frame[DSI_WROFF_FPWRITE + 64];
+    char *wbuf = NULL;
+    size_t i;
+    size_t cc;
+    int ret;
+    memset(frame, 0, DSI_WROFF_FPWRITE);
+
+    for (i = 0; i < 64; i++) {
+        frame[DSI_WROFF_FPWRITE + i] = (uint8_t)i;
+    }
+
+    ret = dsi_test_receive(DSIFUNC_WRITE, DSI_WROFF_FPWRITE,
+                           DSI_WROFF_FPWRITE + 64, frame, sizeof(frame),
+                           4096, &dsi);
+
+    if (ret != DSIFUNC_WRITE || dsi.eof - dsi.start != 64) {
+        dsi_test_cleanup(&dsi);
+        return -1;
+    }
+
+    memset(dsi.commands, 0xAA, 4096);
+    cc = dsi_writeinit(&dsi, &wbuf);
+
+    if (cc != 64 || dsi.datasize != 0) {
+        dsi_test_cleanup(&dsi);
+        return -1;
+    }
+
+    for (i = 0; i < 64; i++) {
+        if (dsi.commands[i] != 0xAA) {
+            dsi_test_cleanup(&dsi);
+            return -1;
+        }
+    }
+
+    if (wbuf == NULL || wbuf < dsi.buffer || wbuf + cc > dsi.end
+            || wbuf[0] != 0 || (uint8_t)wbuf[63] != 63) {
+        dsi_test_cleanup(&dsi);
+        return -1;
+    }
+
+    dsi_test_cleanup(&dsi);
+    return 0;
+}
+
+/* Non-write commands: dsi_len itself is bounded by the quantum. */
+static int utest_dsi_receive_rejects_overquantum_cmd(void)
+{
+    DSI dsi;
+    uint8_t payload[1] = { AFP_LOGOUT };
+    int ret;
+    ret = dsi_test_receive(DSIFUNC_CMD, 0, 4097, payload, 1, 4096, &dsi);
+    dsi_test_cleanup(&dsi);
+    return ret == 0 ? 0 : -1;
+}
+
+/* A command frame with no payload at all: the dispatcher reads commands[0] to
+ * pick the AFP call, so it would take it from whatever the previous request
+ * left behind. Every other length check here is an upper bound. */
+static int utest_dsi_receive_rejects_zero_length_cmd(void)
+{
+    DSI dsi;
+    uint8_t payload[1] = { AFP_LOGOUT };
+    int ret;
+    ret = dsi_test_receive(DSIFUNC_CMD, 0, 0, payload, 0, 4096, &dsi);
+    dsi_test_cleanup(&dsi);
+    return ret == 0 ? 0 : -1;
+}
+
+static int utest_dsi_receive_valid_cmd(void)
+{
+    uint8_t payload[2] = {AFP_LOGIN, 0};
+    DSI dsi;
+    int ret;
+    ret = dsi_test_receive(DSIFUNC_CMD, 0, sizeof(payload), payload,
+                           sizeof(payload), 16, &dsi);
+
+    if (ret != DSIFUNC_CMD || dsi.cmdlen != sizeof(payload)
+            || memcmp(dsi.commands, payload, sizeof(payload)) != 0) {
+        dsi_test_cleanup(&dsi);
+        return -1;
+    }
+
+    dsi_test_cleanup(&dsi);
+    return 0;
+}
+
+static int utest_dsi_receive_rejects_oversized_payload(void)
+{
+    DSI dsi;
+    int ret;
+    ret = dsi_test_receive(DSIFUNC_CMD, 0, 17, NULL, 0, 16, &dsi);
+
+    if (ret != 0) {
+        dsi_test_cleanup(&dsi);
+        return -1;
+    }
+
+    dsi_test_cleanup(&dsi);
+    return 0;
+}
+
+static int utest_dsi_receive_rejects_write_offset_past_payload(void)
+{
+    uint8_t payload[4] = {AFP_WRITE, 0, 0, 0};
+    DSI dsi;
+    int ret;
+    ret = dsi_test_receive(DSIFUNC_WRITE, 8, sizeof(payload), payload,
+                           sizeof(payload), 16, &dsi);
+
+    if (ret != 0) {
+        dsi_test_cleanup(&dsi);
+        return -1;
+    }
+
+    dsi_test_cleanup(&dsi);
+    return 0;
+}
+
+int main(int argc, char *argv[])
+{
+    int reti;
+    uint16_t vid;
+    uint16_t vidsys;
+    struct vol *vol;
+    struct vol *volsys;
+    struct dir *retdir;
+    struct path *path;
+    int test_report_fd;
+    signal(SIGPIPE, SIG_IGN);
+
+    /* Resolve test.conf to an absolute path before any chdir (see args[] note). */
+    if (realpath("test.conf", confpath) == NULL) {
+        /* fall back to the relative name; single-volume use still works */
+        snprintf(confpath, sizeof(confpath), "test.conf");
+    }
+
+    if (argc == 2 && strcmp(argv[1], "--tap") == 0) {
+        test_output_tap = 1;
+    }
+
+    test_report_fd = dup(STDOUT_FILENO);
+
+    if (test_report_fd != -1) {
+        test_report_stream = fdopen(test_report_fd, "w");
+
+        if (test_report_stream == NULL) {
+            close(test_report_fd);
+        }
+    }
+
+    if (test_report_stream == NULL) {
+        if (test_output_tap) {
+            printf("Bail out! failed to initialize TAP output\n");
+            fflush(stdout);
+            exit(1);
+        }
+
+        test_report_stream = stdout;
+    }
+
+    if (test_output_tap) {
+        setvbuf(test_report_stream, NULL, _IONBF, 0);
+    }
+
+    /* initialize */
+    test_section("Initializing", "============");
+    /* Log to stderr, not /dev/tty: under a non-interactive runner (CI, meson
+     * test, docker run) there is no controlling terminal, so /dev/tty writes
+     * fail with ENXIO and every LOG() is silently dropped.  stderr is captured. */
+    TEST(setuplog("default:note", "/dev/stderr", true),
+         "init logging to stderr");
+    TEST_int(utest_delete_veto_symlink_stays_in_volume(), 0,
+             "delete veto files unlinks directory symlinks without following them");
+    TEST_int(utest_delete_veto_recursive(), 0,
+             "delete veto files removes matching trees and preserves ordinary files");
+    TEST_int_or_skip(utest_delete_veto_dirfd_failure(), 0,
+                     "delete veto files closes its directory stream when dirfd fails");
+    TEST_int(utest_decompose_reserves_terminator(), 0,
+             "decompose_w reserves space for its UTF-16 terminator");
+    TEST_int(utest_fork_range_rejects_wrapped_read(), 0,
+             "fork read bounds reject signed offset-plus-count overflow");
+    TEST_int(utest_ad_copy_header_valid_finderinfo(), 0,
+             "ad_copy_header copies a valid FinderInfo entry");
+    TEST_int(utest_ad_copy_header_bounds_finderinfo(), 0,
+             "ad_copy_header rejects oversized FinderInfo without overwriting destination");
+    TEST_int(utest_ad_copy_header_rejects_before_writing(), 0,
+             "ad_copy_header leaves the destination untouched when an entry is rejected");
+    TEST_int(utest_ad_copy_header_skips_dfork(), 0,
+             "ad_copy_header does not copy data-fork entries");
+    /* DSI unit tests: frame acceptance, write handoff, quantum shaping. */
+    TEST_int(utest_dsi_receive_accepts_full_quantum_write(DSI_WROFF_FPWRITE), 0,
+             "dsi_stream_receive accepts full-quantum FPWrite in one record");
+    TEST_int(utest_dsi_receive_accepts_full_quantum_write(DSI_WROFF_FPWRITEEXT), 0,
+             "dsi_stream_receive accepts full-quantum FPWriteExt in one record");
+    TEST_int(utest_dsi_receive_rejects_overquantum_write(DSI_WROFF_FPWRITE), 0,
+             "dsi_stream_receive rejects over-quantum FPWrite data");
+    TEST_int(utest_dsi_receive_rejects_overquantum_write(DSI_WROFF_FPWRITEEXT), 0,
+             "dsi_stream_receive rejects over-quantum FPWriteExt data");
+    TEST_int(utest_dsi_receive_rejects_overquantum_cmd(), 0,
+             "dsi_stream_receive keeps strict bound for non-write commands");
+    TEST_int(utest_dsi_receive_validates_doff(), 0,
+             "dsi_stream_receive validates write data offset");
+    TEST_int(utest_dsi_writeinit_no_duplicate_copy(), 0,
+             "dsi_writeinit hands buffered payload off without copying");
+    TEST_int(utest_dsi_align_quantum(), 0,
+             "dsi_align_quantum terminates within floors and page-aligns");
+    TEST_int(utest_readbuf_clamp(), 0,
+             "netatalk_readbuf_clamp bounds the read-ahead product");
+    TEST_int(utest_dsi_receive_valid_cmd(), 0,
+             "DSI receive accepts valid command frame");
+    TEST_int(utest_dsi_receive_rejects_oversized_payload(), 0,
+             "DSI receive rejects payload larger than server quantum");
+    TEST_int(utest_dsi_receive_rejects_write_offset_past_payload(), 0,
+             "DSI receive rejects DSIWrite offset beyond payload");
+#ifdef WITH_SPOTLIGHT
+    TEST_int(utest_spotlight_rejects_empty_long_cnids(), 0,
+             "Spotlight rejects long-form empty CNID array");
+    TEST_int(utest_spotlight_cnid_array_types(), 0,
+             "Spotlight accepts only uint64_t query item arrays");
+#endif
+    TEST_int(utest_dsi_receive_rejects_zero_length_cmd(), 0,
+             "DSI receive rejects a command frame with no AFP function byte");
+#ifndef NO_DDP
+    TEST_int(utest_atp_queue_push_evicts_oldest(), 0,
+             "ATP queue: full queue evicts the oldest, not the arrival");
+    TEST_int(utest_atp_queue_push_keeps_newest(), 0,
+             "ATP queue: the packet just received is never the victim");
+#endif /* NO_DDP */
+    /* Config-resolution tests: self-contained fixtures with their own
+     * AFPObj + temp configs.  They MUST run before the harness's own
+     * config/volume init below, which leaves process state live for the
+     * lock/fork tests. */
+    TEST_int_or_skip(utest_conf_parse_bool(), 0,
+                     "conf_parse_bool: strict boolean spellings, invalid values warn");
+    TEST_int_or_skip(utest_conf_permission_options_require_unix_priv(), 0,
+                     "volume permission options are ignored when unix priv is disabled");
+    TEST_int_or_skip(utest_conf_ea_fallback(), 0,
+                     "ea resolves volume -> preset -> [Global] -> auto-detect");
+    TEST_int_or_skip(utest_conf_strict_locking_keys(), 0,
+                     "strict locking key, afp read locks alias, precedence, explicitness");
+    TEST_int_or_skip(utest_conf_srp_verifier_path_keys(), 0,
+                     "SRP verifier path key, deprecated passwd-file alias, precedence");
+    TEST_int_or_skip(utest_conf_spotlight_results_limit_keys(), 0,
+                     "spotlight results limit key, sparql results limit alias, precedence");
+    TEST_int_or_skip(utest_conf_multiproto_defaults(), 0,
+                     "multi protocol = yes applies the coherency defaults with notes");
+    TEST_int_or_skip(utest_conf_multiproto_explicit_wins(), 0,
+                     "multi protocol never overrides explicit settings, warns instead");
+    TEST_int_or_skip(utest_conf_no_multiproto_regression(), 0,
+                     "no multi protocol: strict locking off, freq honoured");
+    TEST_int_or_skip(utest_conf_stock_defaults(), 0,
+                     "stock config gets the single-accessor posture (freq 100)");
+    TEST_int_or_skip(utest_conf_dircache_validation_freq_range(), 0,
+                     "dircache validation freq is bounded at parse, unusable values not explicit");
+    TEST_int_or_skip(utest_conf_multiproto_reverts_unusable_freq(), 0,
+                     "multi protocol still defaults an unusable explicit freq to 1");
+    TEST_int_or_skip(utest_conf_ea_samba_no_defaults(), 0,
+                     "ea = samba selects the storage format only, no coherency defaults");
+    TEST_int_or_skip(utest_conf_multiproto_ea_recommendation(), 0,
+                     "multi protocol volume without ea = samba logs the recommendation");
+    TEST_int_or_skip(utest_conf_samba_requires_ea(), 0,
+                     "ea = samba volume without filesystem EAs fails to load");
+    TEST_int_or_skip(utest_conf_samba_ea_failure_keeps_vid(), 0,
+                     "volume refused for missing EAs returns its volume id");
+    TEST_int_or_skip(utest_conf_multiproto_defaults_not_leaked_on_failed_volume(),
+                     0,
+                     "failed multi protocol volume leaves process defaults untouched");
+    TEST_int_or_skip(utest_conf_multiproto_reverts_compiled_defaults(), 0,
+                     "multi protocol reverts performance-oriented compiled defaults");
+    TEST_int_or_skip(utest_conf_load_afp_conf_vols_locked(), 0,
+                     "config loader fails closed under lock contention, state-neutral");
+    TEST_int(utest_cnid_wrapper_sets_errno(), 0,
+             "CNID wrapper rejection sets its own errno, not a stale one");
+    TEST_int(utest_cnid_error_codes_distinct(), 0,
+             "CNID error codes are distinct and clear of the errno range");
+    TEST_int(utest_cnid_volume_tag_identity(), 0,
+             "volume tag names the CNID table, independent of v_vid");
+    TEST_int(utest_cnid_valide_byteorder(), 0,
+             "CNID wrapper validates returned ids in host byte order");
+    TEST_int(utest_cnid_resolve_dotdot_rejected(), 0,
+             "CNID wrapper '..' rejection invalidates *id and classifies corrupt");
+    TEST_int_or_skip(utest_conf_dircache_resolve_size(), 0,
+                     "dircache_resolve_size: default, minimum, round-up, clamp");
+    TEST(afp_options_parse_cmdline(&obj, 3, &args[0]),
+         "parse afpd command-line options");
+    TEST_int(afp_config_parse(&obj, NULL), 0,
+             "parse afp.conf into AFPObj config");
+    TEST_expr(reti = 0,
+              obj.options.Cnid_srv != NULL
+              && strcmp(obj.options.Cnid_srv, "127.0.0.1") == 0,
+              "config: CNID server parsed as 127.0.0.1");
+    TEST_expr(reti = 0,
+              obj.options.Cnid_port != NULL
+              && strcmp(obj.options.Cnid_port, "4700") == 0,
+              "config: CNID port parsed as 4700");
+    TEST_int(configinit(&obj, &aspobj), 0,
+             "initialize server config state");
+    TEST(cnid_init(), "initialize CNID subsystem");
+    TEST_int_or_skip(utest_cnid_sqlite_symlinks_rejected(), 0,
+                     "sqlite CNID rejects main, WAL, and SHM symlink attacks");
+    TEST(load_afp_conf_vols(&obj, LV_ALL), "load all volumes from config");
+    obj.afp_version = 34;
+    /* No IPC channel or dircache hint pipe in test harness */
+    obj.ipc_fd = -1;
+    obj.hint_fd = -1;
+    /* Set global AFPobj — normally done by afp_over_dsi() which tests bypass.
+     * Before dircache_init() so the cache runs in the configured (default:
+     * ARC) mode, as in production. */
+    AFPobj = &obj;
+    /* Both cache modes ship, so the suite runs once under each; the LRU leg
+     * is the only cover for index_queue and dircache_evict() */
+    const char *dcmode = getenv("AFPDTEST_DIRCACHE_MODE");
+
+    if (dcmode != NULL && strcmp(dcmode, "lru") == 0) {
+        obj.options.dircache_mode = 0;
+    }
+
+    TEST_int(dircache_init(8192), 0, "initialize dircache (8192 entries)");
+    test_section(obj.options.dircache_mode ? "dircache mode: ARC"
+                 : "dircache mode: LRU", "");
+    TEST_int(dircache_test_ghost_trim_selection(), 0,
+             "ARC ghost trim never releases the ghost being promoted");
+
+    if (!test_output_tap) {
+        fprintf(test_stream(), "\n");
+    }
+
+    /* now run tests */
+    test_section("Running tests", "=============");
+    TEST_expr(vid = openvol(&obj, "afpd_test"), vid != 0,
+              "open the afpd_test volume");
+    TEST_expr(vol = getvolbyvid(vid), vol != NULL,
+              "resolve volume by volume id");
+    /* Second volume on the ea=sys backend (metadata in EAs, not a ._ sidecar), so
+     * the backend-specific tests can run both legs in-process — but only where the
+     * filesystem actually supports user xattrs.  openvol() does not write-probe, so
+     * gate on the capability (a real xattr round-trip) to skip honestly elsewhere. */
+    volsys = NULL;
+
+    if (test_capability(TEST_CAP_EA_SYS, vol)) {
+        TEST_expr(vidsys = openvol(&obj, "afpd_test_sys"), vidsys != 0,
+                  "open the afpd_test_sys (ea=sys) volume");
+        TEST_expr(volsys = getvolbyvid(vidsys), volsys != NULL,
+                  "resolve ea=sys volume by volume id");
+    }
+
+    /* No volume-level "cnid server" (only the dbd backend uses it), so the volume
+     * inherits the Global value; the port exercises the no-port default. */
+    TEST_expr(reti = 0,
+              vol->v_cnidserver != NULL
+              && strcmp(vol->v_cnidserver, "127.0.0.1") == 0,
+              "volume: CNID server inherited from Global");
+    TEST_expr(reti = 0,
+              vol->v_cnidport != NULL
+              && strcmp(vol->v_cnidport, "4700") == 0,
+              "volume: CNID port defaults to 4700");
+    TEST_int_or_skip(utest_cnid_add_busy_not_fatal(vol), 0,
+                     "cnid_add: contended backend classifies BUSY, not session-fatal");
+    TEST_int_or_skip(utest_cnid_resolve_notfound_errno(vol), 0,
+                     "cnid_resolve: not-found classifies out of the syscall errno range");
+    TEST_int_or_skip(utest_cnid_corrupt_row_classified(vol), 0,
+                     "cnid_get/resolve: 64-bit rows classify corrupt, never truncate");
+    TEST_int_or_skip(utest_cnid_find_no_truncated_id(vol), 0,
+                     "cnid_find: search results never carry a truncated id");
+    TEST_int_or_skip(utest_cnid_dup_row_no_truncated_delete(vol), 0,
+                     "cnid_lookup: duplicate cleanup never deletes through a truncated id");
+    TEST_int_or_skip(utest_cnid_uuid_case_keeps_table(vol), 0,
+                     "cnid_open: a case-flipped volume UUID reuses the live table");
+    /* Last of the CNID group: recovering from the reset empties the volume's
+     * table, so anything expecting a CNID minted earlier must run before it */
+    TEST_int_or_skip(utest_cnid_add_depletion_resets(vol), 0,
+                     "cnid_add: exhausting the CNID space reports CNID_ERR_RESET");
+    /* test directory.c stuff */
+    TEST_expr(retdir = dirlookup(vol, DIRDID_ROOT_PARENT), retdir != NULL,
+              "dirlookup: root parent directory");
+    TEST_expr(retdir = dirlookup(vol, DIRDID_ROOT), retdir != NULL,
+              "dirlookup: root directory");
+    TEST_expr(path = cname(vol, retdir, cnamewrap("Network Trash Folder")),
+              path != NULL,
+              "cname: resolve 'Network Trash Folder'");
+    TEST_expr(retdir = dirlookup(vol, DIRDID_ROOT), retdir != NULL,
+              "dirlookup: root directory again");
+    TEST_int(getfiledirparms(&obj, vid, DIRDID_ROOT_PARENT, "afpd_test"), 0,
+             "getfiledirparms: volume root");
+    TEST_int(getfiledirparms(&obj, vid, DIRDID_ROOT, ""), 0,
+             "getfiledirparms: root dir, empty name");
+    TEST_expr(reti = createdir(&obj, vid, DIRDID_ROOT, "dir1"),
+              reti == 0 || reti == AFPERR_EXIST,
+              "createdir: 'dir1' (created or already exists)");
+    TEST_int(getfiledirparms(&obj, vid, DIRDID_ROOT, "dir1"), 0,
+             "getfiledirparms: 'dir1'");
+    TEST_int(getfiledirparms(&obj, vid, DIRDID_ROOT, "\000\000"), 0,
+             "getfiledirparms: null-name edge case");
+    TEST_int(createfile(&obj, vid, DIRDID_ROOT, "dir1/file1"), 0,
+             "createfile: 'dir1/file1'");
+    TEST_int(delete (&obj, vid, DIRDID_ROOT, "dir1/file1"), 0,
+             "delete: 'dir1/file1'");
+    TEST_int(delete (&obj, vid, DIRDID_ROOT, "dir1"), 0,
+             "delete: 'dir1' directory");
+    TEST_int(createfile(&obj, vid, DIRDID_ROOT, "file1"), 0,
+             "createfile: 'file1' at root");
+    TEST_int(getfiledirparms(&obj, vid, DIRDID_ROOT, "file1"), 0,
+             "getfiledirparms: 'file1'");
+    TEST_int(delete (&obj, vid, DIRDID_ROOT, "file1"), 0,
+             "delete: 'file1'");
+    /* test enumerate.c stuff */
+    TEST_int(enumerate(&obj, vid, DIRDID_ROOT), 0,
+             "enumerate: root directory contents");
+    /* dircache lifetime: dir_add error path must not double-free a stray
+     * entry already queued on invalid_dircache_entries (sanitizer leg
+     * aborts on the second free) */
+    TEST_int(test003_dir_add_error_no_double_free(vol), 0,
+             "dir_add error path: queued stray entry not freed twice");
+    /* getmetadata must not expunge a valid entry when the caller's stat
+     * was never filled (LNAME-only FPGetForkParms shape) */
+    TEST_int(test004_getmetadata_nostat_keeps_cache(vol), 0,
+             "getmetadata: unfilled stat is not external-replacement evidence");
+    /* an open fork outlives its path: identity comes from the held fd,
+     * and the dead path must not be minted into the dircache */
+    TEST_int(test005_getmetadata_open_fork_outlives_path(vol), 0,
+             "getmetadata: open fork identified via held fd when path is gone");
+    /* ea=sys can hold a resource fork with no metadata EA (foreign
+     * writers); the negative AD cache must not mask its length */
+    TEST_int_or_skip(volsys ? test006_rflen_rfork_without_metadata(volsys)
+                     : TEST_SKIP, 0,
+                     "getmetadata: rfork without metadata EA reports real RFLEN");
+    TEST_int(test007_add_over_existing_key_leaves_one(vol), 0,
+             "dircache: adding over an existing key leaves exactly one entry");
+    TEST_int(test008_reindex_over_stale_key_expunges(vol), 0,
+             "dircache: re-keying onto a held name retires the stale holder");
+    TEST_int(test009_file_add_over_curdir_did(vol), 0,
+             "dircache: a file expunging curdir hands curdir to the volume root");
+    TEST_int(test010_full_cache_accepts_adds(vol, 8192), 0,
+             "dircache: a full cache keeps accepting inserts");
+    /* pfd cache: strict ostat equivalence (quiescent), and the
+     * divergence window — probe bound + three-way sync-check no-thrash */
+    TEST_int(test_pfd_ostat_equivalence(vol), 0,
+             "pfd_ostat: byte-identical to ostat across the quiescent matrix");
+    TEST_int(test_pfd_rename_repairs_child_path(vol), 0,
+             "pfd_ostat: stale child d_fullpath repaired from re-pathed parent");
+    TEST_int(test_pfd_probe_rename_detection(vol), 0,
+             "pfd_ostat: rename-away caught by probe bound; no refill thrash");
+    /* fork/adouble fault-injection unit tests (TEST_int_or_skip: tests that
+     * cannot run on this platform/build return TEST_SKIP rather than failing) */
+    TEST_int_or_skip(utest_faultinject_selftest(vol), 0,
+                     "fault-injection: LD_PRELOAD interposer is active");
+    TEST_int_or_skip(utest_openfork_no_fd_leak(vol), 0,
+                     "afp_openfork() error path closes the leaked fork");
+    TEST_int_or_skip(utest_shared_adouble_refcount_balance(vol), 0,
+                     "shared adouble: ad_close() refcount balance, no early fd close");
+    TEST_int_or_skip(utest_adclose_underflow_aborts(vol), 0,
+                     "ad_close() hard-fails (abort) on adf_refcount underflow");
+    TEST_int_or_skip(utest_ro_retry_strips_destructive_flags(vol), 0,
+                     "read-only downgrade retry strips O_TRUNC (no truncate)");
+    TEST_int_or_skip(utest_ad2openflags_accmode(vol), 0,
+                     "ad2openflags: SETSHRMD|RDONLY promoted to O_RDWR, plain RDONLY stays RO");
+    /* delete-conflict GET / of_get_locks / ad_testlock_range unit tests */
+    TEST_int_or_skip(utest_testlock_range_clamp(vol), 0,
+                     "ad_testlock_range: data-zone probe is clamped, never sweeps the band");
+    TEST_int_or_skip(utest_testlock_whole(vol), 0,
+                     "ad_testlock_whole: one unclamped F_GETLK spanning content + band");
+    TEST_int_or_skip(utest_testlock_range_no_self_report(vol), 0,
+                     "ad_testlock_range: F_GETLK does not report our own band entry");
+    TEST_int_or_skip(utest_testlock_range_wrlck_sees_rdlck(vol), 0,
+                     "ad_testlock_range: F_WRLCK probe sees a peer's F_RDLCK band entry");
+    TEST_int_or_skip(utest_of_get_locks_contract(vol), 0,
+                     "of_get_locks: positional band bitmap, independent df/rf, tri-valued");
+    TEST_int_or_skip(utest_of_get_locks_fastpath(vol), 0,
+                     "of_get_locks: >=2-dimension whole-fd fast path, per-bit on a hit");
+    TEST_int_or_skip(utest_of_get_locks_failclosed(vol), 0,
+                     "of_get_locks: fail-closed/NOENT/absent-rfork (v2 backend)");
+    /* same fail-closed + NORF error-handling contract on the ea=sys backend */
+    TEST_int_or_skip(volsys ? utest_of_get_locks_failclosed(volsys) : TEST_SKIP, 0,
+                     "of_get_locks: fail-closed/NOENT/absent-rfork (ea=sys backend)");
+    TEST_int_or_skip(utest_deletefile_quirk_hazard(vol), 0,
+                     "POSIX close-drops-locks hazard is real here (negative control)");
+    TEST_int_or_skip(utest_deletefile_quirk(vol), 0,
+                     "deletefile conflict GET through a held fd preserves the held lock");
+    TEST_int_or_skip(utest_deletefile_nodelete(vol), 0,
+                     "deletefile honours NODELETE (v2 backend)");
+    /* ea=sys leg: only where the filesystem supports user xattrs (else volsys is
+     * NULL and the test skips, like any other unmet capability). */
+    TEST_int_or_skip(volsys ? utest_deletefile_nodelete(volsys) : TEST_SKIP, 0,
+                     "deletefile honours NODELETE (ea=sys backend)");
+    /* release-path correctness: per-fork unlock, coalesced-union release, unlock-fail log */
+    TEST_int_or_skip(utest_shared_rlock(vol), 0,
+                     "shared read lock: kernel lock survives first release, drops on last");
+    TEST_int_or_skip(utest_overlap_strand(vol), 0,
+                     "overlapping read locks: union unlock leaves no stranded remainder");
+    TEST_int_or_skip(utest_freelock_unlck_fail_logs(vol), 0,
+                     "adf_freelock: a failed F_UNLCK is logged and the entry still dropped");
+    TEST_int_or_skip(utest_fork_setmode_fdeny(vol), 0,
+                     "fork_setmode_deny: each access mode maps to the correct deny bits");
+    TEST_int(utest_of_alloc_fifo(vol), 0,
+             "of_alloc: refnum==slot, never 0, of_find round-trip, FIFO reuse window");
+    /* drives a full closevol/openvol cycle on vol and hands it back open */
+    TEST_int(test_pfd_vol_close_purges_slots(&obj, vol), 0,
+             "closevol: pfd slots keyed on the volume are retired");
+    /* cleanup — vol may be closed if the cycle's reopen failed (closevol
+     * is not idempotent: dir_free(v_root) has no NULL guard) */
+    curdir = NULL;
+
+    if (vol->v_flags & AFPVOL_OPEN) {
+        closevol(&obj, vol);
+    }
+
+    if (volsys) {
+        closevol(&obj, volsys);
+    }
+
+    unload_volumes(&obj);
+    test_plan(test_case_num);
+}

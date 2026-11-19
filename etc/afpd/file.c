@@ -1,0 +1,3513 @@
+/*
+ * Copyright (c) 1990,1993 Regents of The University of Michigan.
+ * Copyright (c) 2026 Andy Lemin (andylemin)
+ * All Rights Reserved.  See COPYRIGHT.
+ */
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif /* HAVE_CONFIG_H */
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/param.h>
+#include <utime.h>
+
+#include <atalk/adouble.h>
+#include <atalk/afp.h>
+#include <atalk/afp_util.h>
+#include <atalk/cnid.h>
+#include <atalk/dsi.h>
+#include <atalk/fce_api.h>
+#include <atalk/globals.h>
+#include <atalk/logger.h>
+#include <atalk/netatalk_conf.h>
+#include <atalk/server_ipc.h>
+
+#ifdef WITH_SPOTLIGHT
+#include <atalk/spotlight.h>
+#endif
+
+#include <atalk/unix.h>
+#include <atalk/util.h>
+#include <atalk/vfs.h>
+
+#include "desktop.h"
+#include "dircache.h"
+#include "directory.h"
+#include "file.h"
+#include "filedir.h"
+#include "ad_cache.h"
+#include "fork.h"
+#include "unix.h"
+#include "volume.h"
+
+/*!
+ * @code
+ * the format for the finderinfo fields (from IM: Toolbox Essentials):
+ * field         bytes        subfield    bytes
+ *
+ * files:
+ * ioFlFndrInfo  16      ->       type    4  type field
+ *                             creator    4  creator field
+ *                               flags    2  finder flags:
+ *					     alias, bundle, etc.
+ *                            location    4  location in window
+ *                              folder    2  window that contains file
+ *
+ * ioFlXFndrInfo 16      ->     iconID    2  icon id
+ *                              unused    6  reserved
+ *                              script    1  script system
+ *                              xflags    1  reserved
+ *                           commentID    2  comment id
+ *                           putawayID    4  home directory id
+ * @endcode
+ */
+
+const uint8_t ufinderi[ADEDLEN_FINDERI] = {
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0
+};
+
+static const uint8_t old_ufinderi[] = {
+    'T', 'E', 'X', 'T', 'U', 'N', 'I', 'X'
+};
+
+/* Resolve a file path's dircache entry once per request: consult the
+ * memoized d_cached first (strnlen and hash walk skipped on a hit), fall
+ * back to the by-name search, and memoize the result for later consumers. */
+static struct dir *path_resolve_cached_file(const struct vol *vol,
+                                            const struct dir *dir, struct path *path)
+{
+    struct dir *cached = path_cached_file(path);
+
+    if (cached == NULL && path->u_name != NULL) {
+        cached = dircache_search_by_name(vol, dir, path->u_name,
+                                         strnlen(path->u_name,
+                                                 CNID_MAX_PATH_LEN));
+        path->d_cached = cached;
+    }
+
+    return cached;
+}
+
+static int has_dotdot_component(const char *path)
+{
+    const char *p = path;
+
+    while (*p) {
+        size_t len;
+        const char *slash = strchr(p, '/');
+        len = slash ? (size_t)(slash - p) : strlen(p);
+
+        if (len == 2 && p[0] == '.' && p[1] == '.') {
+            return 1;
+        }
+
+        if (!slash) {
+            break;
+        }
+
+        p = slash + 1;
+    }
+
+    return 0;
+}
+
+static int path_is_inside_volume(const struct vol *vol, const char *path)
+{
+    size_t volpath_len = strlen(vol->v_path);
+
+    if (volpath_len == 1 && vol->v_path[0] == '/') {
+        return path[0] == '/';
+    }
+
+    if (strncmp(path, vol->v_path, volpath_len) != 0) {
+        return 0;
+    }
+
+    return path[volpath_len] == '\0' || path[volpath_len] == '/';
+}
+
+static int symlink_target_safe(const struct vol *vol,
+                               const char *link_path,
+                               const char *target)
+{
+    char target_path[MAXPATHLEN + 1];
+    char link_dir[MAXPATHLEN + 1];
+    char *slash;
+    char *resolved_target = NULL;
+    int safe = 0;
+
+    if (target[0] == '/' || has_dotdot_component(target)) {
+        return 0;
+    }
+
+    if (strlcpy(link_dir, link_path, sizeof(link_dir)) >= sizeof(link_dir)) {
+        return 0;
+    }
+
+    slash = strrchr(link_dir, '/');
+
+    if (slash == link_dir) {
+        slash[1] = '\0';
+    } else if (slash) {
+        *slash = '\0';
+    } else {
+        strlcpy(link_dir, ".", sizeof(link_dir));
+    }
+
+    if (snprintf(target_path, sizeof(target_path), "%s/%s", link_dir, target)
+            >= sizeof(target_path)) {
+        return 0;
+    }
+
+    resolved_target = realpath_safe(target_path);
+
+    if (resolved_target) {
+        if (path_is_inside_volume(vol, resolved_target)) {
+            struct stat vol_st, target_st;
+
+            if (stat(vol->v_path, &vol_st) == 0 &&
+                    stat(resolved_target, &target_st) == 0 &&
+                    vol_st.st_dev == target_st.st_dev) {
+                safe = 1;
+            }
+        }
+
+        free(resolved_target);
+    }
+
+    return safe;
+}
+
+/*!
+ * @brief Check whether AFP DeleteInhibit forbids a destructive operation.
+ *
+ * Read the in-core header when a fork with loaded metadata is held; otherwise
+ * use a private ad_metadata().  Never ad_open(HF) onto of->of_ad: with v2 the
+ * sidecar shares the resource-fork inode and with EA the metadata fd is the
+ * data fd, so a transient metadata open and close could strand a held lock.
+ * Metadata read errors fail closed.
+ *
+ * @param[in] vol       volume containing the file
+ * @param[in] dirfd     parent directory fd, or -1 for the current directory
+ * @param[in] file      file name to check
+ *
+ * @returns AFP_OK when replacement is allowed, AFPERR_OLOCK when DeleteInhibit
+ *          is set, or AFPERR_ACCESS when the metadata cannot be read safely
+ */
+static int check_delete_inhibit(const struct vol *vol, int dirfd, char *file)
+{
+    struct path dpath = {0};
+    const struct ofork *ofm;
+    uint16_t attr = 0;
+    dpath.u_name = file;
+    ofm = (dirfd != -1) ? of_findnameat(dirfd, &dpath)
+          : of_findname(vol, &dpath);
+
+    if (ofm != NULL && ad_meta_open(ofm->of_ad)) {
+        ad_getattr(ofm->of_ad, &attr);
+    } else {
+        struct adouble admeta;
+        ad_init(&admeta, vol);
+
+        /* ADFLAGS_CHECK_OF opens the data fork, allowing ad_metadata() to retry
+         * an EACCES read as root.  Without it, an EA path read can mask EACCES
+         * as ENOENT and miss NODELETE.  This transient open is safe because no
+         * metadata-bearing fork was found above. */
+        if (ad_metadataat(dirfd, file, ADFLAGS_CHECK_OF, &admeta) == 0) {
+            ad_getattr(&admeta, &attr);
+            ad_close(&admeta, ADFLAGS_HF | ADFLAGS_CHECK_OF);
+        } else if (errno != ENOENT) {
+            LOG(log_error, logtype_afpd,
+                "check_delete_inhibit('%s'): metadata read failed (%s); "
+                "refusing destructive operation with AFPERR_ACCESS",
+                file, strerror(errno));
+            return AFPERR_ACCESS;
+        }
+    }
+
+    if (!(vol->v_ignattr & ATTRBIT_NODELETE)
+            && (attr & htons(ATTRBIT_NODELETE))) {
+        return AFPERR_OLOCK;
+    }
+
+    return AFP_OK;
+}
+
+/*!
+ * @brief Atomically replace a file with a symbolic link.
+ *
+ * Stage the symlink beside its destination and rename it over the file.
+ * symlink() supplies O_EXCL-like collision handling, so an existing temporary
+ * name is never overwritten.  If staging or rename fails, the original file
+ * remains in place and the temporary symlink is removed when possible.
+ *
+ * @param[in] path      path of the file to replace
+ * @param[in] target    symbolic link target
+ *
+ * @returns 0 on success, -1 on error with errno set
+ */
+static int replace_with_symlink(const char *path, const char *target)
+{
+    static unsigned int serial;
+    char tmppath[MAXPATHLEN + 1];
+    const char *slash = strrchr(path, '/');
+    size_t dirlen = slash ? (size_t)(slash - path + 1) : 0;
+    int saved_errno;
+
+    for (unsigned int attempt = 0; attempt < 128; attempt++) {
+        int len = snprintf(tmppath, sizeof(tmppath),
+                           "%.*s.netatalk-symlink-%ld-%u",
+                           (int)dirlen, path, (long)getpid(), serial++);
+
+        if (len < 0 || (size_t)len >= sizeof(tmppath)) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+
+        if (symlink(target, tmppath) == 0) {
+            if (rename(tmppath, path) == 0) {
+                return 0;
+            }
+
+            saved_errno = errno;
+            netatalk_unlink(tmppath);
+            errno = saved_errno;
+            return -1;
+        }
+
+        if (errno != EEXIST) {
+            return -1;
+        }
+    }
+
+    errno = EEXIST;
+    return -1;
+}
+
+/* ----------------------
+*/
+static int default_type(void *finder)
+{
+    if (!memcmp(finder, ufinderi, 8) || !memcmp(finder, old_ufinderi, 8)) {
+        return 1;
+    }
+
+    return 0;
+}
+
+/* FIXME path : unix or mac name ? (for now it's unix name ) */
+void *get_finderinfo(const struct vol *vol, const char *upath,
+                     struct adouble *adp, void *data, int islink)
+{
+    struct extmap       *em;
+    void                *ad_finder = NULL;
+    int                 chk_ext = 0;
+
+    if (adp) {
+        ad_finder = ad_entry(adp, ADEID_FINDERI);
+    }
+
+    if (ad_finder) {
+        memcpy(data, ad_finder, ADEDLEN_FINDERI);
+
+        /* default type ? */
+        if (default_type(ad_finder)) {
+            chk_ext = 1;
+        }
+    } else {
+        memcpy(data, ufinderi, ADEDLEN_FINDERI);
+        chk_ext = 1;
+
+        if (upath && vol_inv_dots(vol) && *upath == '.') { /* make it invisible */
+            uint16_t ashort;
+            ashort = htons(FINDERINFO_INVISIBLE);
+            memcpy((char *)data + FINDERINFO_FRFLAGOFF, &ashort, sizeof(ashort));
+        }
+    }
+
+#ifdef __APPLE__
+
+    /* If no adouble finder information was found, check for native macOS info */
+    if (chk_ext && (vol->v_adouble == AD_VERSION_EA)) {
+        char NativeFinderInfo[ADEDLEN_FINDERI] = {'\0'};
+
+        if (ad_open_native_finderinfo(upath, NativeFinderInfo)) {
+            memcpy(data, NativeFinderInfo, ADEDLEN_FINDERI);
+
+            /* default type ? */
+            if (!(default_type(data))) {
+                chk_ext = 0;
+            }
+        }
+    }
+
+#endif
+
+    if (islink && !vol_syml_opt(vol)) {
+        uint16_t linkflag;
+        memcpy(&linkflag, (char *)data + FINDERINFO_FRFLAGOFF, 2);
+        linkflag |= htons(FINDERINFO_ISALIAS);
+        memcpy((char *)data + FINDERINFO_FRFLAGOFF, &linkflag, 2);
+        memcpy((char *)data + FINDERINFO_FRTYPEOFF, "slnk", 4);
+        memcpy((char *)data + FINDERINFO_FRCREATOFF, "rhap", 4);
+    }
+
+    /* Only enter if no appledouble information and no finder information found. */
+    if (chk_ext && (em = getextmap(upath))) {
+        memcpy(data, em->em_type, sizeof(em->em_type));
+        memcpy((char *)data + 4, em->em_creator, sizeof(em->em_creator));
+    }
+
+    return data;
+}
+
+/* ---------------------
+*/
+char *set_name(const struct vol *vol, char *data, cnid_t pid, char *name,
+               cnid_t id, bool utf8)
+{
+    uint32_t   aint;
+    uint32_t   tp_len = 0;
+    char        *tp = NULL;
+    char        *src = name;
+    aint = strlen(name);
+
+    if (!utf8) {
+        /* want mac name */
+        if (utf8_encoding(vol->v_obj)) {
+            /* but name is an utf8 mac name */
+            char *u, *m;
+            /* global static variable... */
+            tp_len = aint;
+            tp = strdup(name);
+
+            if (!(u = mtoupath(vol, name, pid, 1)) || !(m = utompath(vol, u, id, 0))) {
+                aint = 0;
+            } else {
+                aint = strlen(m);
+                src = m;
+            }
+        }
+
+        if (aint > MACFILELEN) {
+            aint = MACFILELEN;
+        }
+
+        *data++ = aint;
+    } else {
+        uint32_t encoding_hint;
+        uint16_t temp;
+
+        /* FIXME safeguard, anyway if no ascii char it's game over */
+        if (aint > UTF8FILELEN_EARLY) {
+            aint = UTF8FILELEN_EARLY;
+        }
+
+        encoding_hint = vol->v_kTextEncoding;
+        memcpy(data, &encoding_hint, sizeof(encoding_hint));
+        data += sizeof(encoding_hint);
+        temp = htons(aint);
+        memcpy(data, &temp, sizeof(temp));
+        data += sizeof(temp);
+    }
+
+    memcpy(data, src, aint);
+    data += aint;
+
+    if (tp) {
+        memcpy(name, tp, tp_len + 1);
+        free(tp);
+    }
+
+    return data;
+}
+
+/*
+ * FIXME: PDINFO is UTF8 and doesn't need adp
+*/
+#define PARAM_NEED_ADP(b) ((b) & ((1 << FILPBIT_ATTR)  |\
+				  (1 << FILPBIT_CDATE) |\
+				  (1 << FILPBIT_MDATE) |\
+				  (1 << FILPBIT_BDATE) |\
+				  (1 << FILPBIT_FINFO) |\
+				  (1 << FILPBIT_RFLEN) |\
+				  (1 << FILPBIT_EXTRFLEN) |\
+				  (1 << FILPBIT_PDINFO) |\
+				  (1 << FILPBIT_FNUM) |\
+				  (1 << FILPBIT_UNIXPR)))
+
+/*!
+ * @brief Get CNID for did/upath args both from database and adouble file
+ *
+ * 1. Get the objects CNID as stored in its adouble file
+ * 2. Get the objects CNID from the database
+ * 3. Store resource fork data
+ *
+ * @param[in,out] vol    volume
+ * @param[in,out] adp    adouble struct of object upath, might be NULL
+ * @param[in] st         stat of upath, must NOT be NULL
+ * @param[in] did        parent CNID of upath
+ * @param[in] upath      name of object
+ * @param[in] len        strlen of upath
+ */
+uint32_t get_id(struct vol *vol,
+                struct adouble *adp,
+                const struct stat *st,
+                const cnid_t did,
+                const char *upath,
+                const int len)
+{
+    uint32_t adcnid;
+    uint32_t dbcnid = CNID_INVALID;
+
+    if (vol->v_cdb != NULL) {
+        /* prime aint with what we think is the cnid, set did to zero for
+           catching moved files */
+        adcnid = ad_getid(adp, st->st_dev, st->st_ino, 0, vol->v_stamp); /* (1) */
+        AFP_CNID_START("cnid_add");
+        dbcnid = cnid_add(vol->v_cdb, st, did, upath, len, adcnid); /* (2) */
+        AFP_CNID_DONE();
+
+        /* Throw errors if cnid_add fails. */
+        if (dbcnid == CNID_INVALID) {
+            /* Callers distinguish a reset by errno, and the logging and IPC
+             * send below clobber it (cnid_volume_reset()'s poll leaves EAGAIN) */
+            const int cnid_errno = errno;
+
+            switch (cnid_errno) {
+            case CNID_ERR_CLOSE: /* the db is closed */
+                /* Callers reply with afp_errno after a CNID_INVALID result */
+                LOG(log_error, logtype_afpd,
+                    "get_id: CNID database is not open for \"%s\"", upath);
+                afp_errno = AFPERR_MISC;
+                break;
+
+            case CNID_ERR_RESET:
+                cnid_volume_reset(vol);
+                afp_errno = AFPERR_MISC;
+                break;
+
+            case CNID_ERR_BUSY:
+                /* Contention, not a broken backend: retryable, unlike the
+                 * CNID_ERR_DB arm below */
+                LOG(log_warning, logtype_afpd,
+                    "get_id: CNID backend busy for \"%s\"", upath);
+                afp_errno = AFPERR_MISC;
+                break;
+
+            case CNID_ERR_CORRUPT:
+                LOG(log_error, logtype_afpd,
+                    "get_id: CNID backend returned unusable data for \"%s\"; "
+                    "the CNID database for this volume should be rebuilt", upath);
+                afp_errno = AFPERR_MISC;
+                break;
+
+            case CNID_ERR_DB:
+                LOG(log_error, logtype_afpd,
+                    "get_id: Connection to the CNID backend DB failed. "
+                    "This is now treated as a fatal error. "
+                    "Is the cnid_metad process running? "
+                    "Please escalate to the upstream project "
+                    "if you suspect this is a bug");
+                exit(EXITERR_SYS);
+
+            case CNID_ERR_PARAM:
+                LOG(log_error, logtype_afpd, "get_id: Incorrect parameters passed to cnid_add");
+                afp_errno = AFPERR_PARAM;
+                break;
+
+            case CNID_ERR_PATH:
+                afp_errno = AFPERR_PARAM;
+                break;
+
+            default:
+                afp_errno = AFPERR_MISC;
+                break;
+            }
+
+            errno = cnid_errno;
+        } else if (adp && adcnid && (adcnid != dbcnid)) { /* (3) */
+            /* Update the resource fork. For a folder adp is always null */
+            LOG(log_debug, logtype_afpd,
+                "get_id(%s/%s): calling ad_setid(old: %u, new: %u)",
+                getcwdpath(), upath, htonl(adcnid), htonl(dbcnid));
+
+            if (ad_setid(adp, st->st_dev, st->st_ino, dbcnid, did, vol->v_stamp)) {
+                if (ad_flush(adp) != 0) {
+                    LOG(log_error, logtype_afpd, "get_id(\"%s\"): can't flush",
+                        fullpathname(upath));
+                }
+            }
+        }
+    }
+
+    return dbcnid;
+}
+
+/* -------------------------- */
+int getmetadata(const AFPObj *obj,
+                struct vol *vol,
+                uint16_t bitmap,
+                struct path *path, struct dir *dir,
+                char *buf, size_t *buflen, struct adouble *adp)
+{
+    char		*data, *l_nameoff = NULL, *upath;
+    char                *utf_nameoff = NULL;
+    char		*ade = NULL;
+    int			bit = 0;
+    uint32_t		aint;
+    cnid_t              id = 0;
+    uint16_t		ashort;
+    uint8_t              achar, fdType[4];
+    struct stat         *st;
+    struct maccess	ma;
+    int                 timeoffset = 0;
+    LOG(log_debug, logtype_afpd, "getmetadata(\"%s\")", path->u_name);
+    upath = path->u_name;
+    st = &path->st;
+    data = buf;
+
+    if (((bitmap & ((1 << FILPBIT_FINFO) | (1 << FILPBIT_LNAME) |
+                    (1 << FILPBIT_PDINFO))) && !path->m_name)
+            || (bitmap & (1 << FILPBIT_LNAME)
+                && utf8_encoding(obj)) /* FIXME should be m_name utf8 filename */
+            || (bitmap & (1 << FILPBIT_FNUM))) {
+        if (!path->id) {
+            bstring fullpath = NULL;
+            struct dir *cachedfile;
+            int path_live = 1;
+            int len = upath ? (int)strnlen(upath, CNID_MAX_PATH_LEN) : 0;
+
+            if ((cachedfile = path_resolve_cached_file(vol, dir, path)) != NULL) {
+                /* Compare fresh stat inode matches dircache entry — only
+                 * when the caller actually filled the stat: an unfilled
+                 * path->st is not evidence of external replacement */
+                if (!path->st_valid || cachedfile->dcache_ino == st->st_ino) {
+                    id = cachedfile->d_did;
+                } else if (path->st_fd) {
+                    /* fd-derived stat: the held object no longer matches
+                     * what the path names. The entry may be right for the
+                     * path — leave it; identity for THIS request must come
+                     * from the held object, below. */
+                    cachedfile = NULL;
+                } else {
+                    /* File replaced externally - invalidate dircache */
+                    LOG(log_debug, logtype_afpd,
+                        "getmetadata: inode mismatch (cached:%llu vs current:%llu), file replaced, invalidating cache",
+                        (unsigned long long)cachedfile->dcache_ino, (unsigned long long)st->st_ino);
+                    dir_remove(vol, cachedfile, 1);  /* Invalid: inode mismatch detected */
+                    cachedfile = NULL;
+                }
+            }
+
+            if (cachedfile == NULL) {
+                /* The pre-stat, liveness probe and dir_new all consume the
+                 * entry's path */
+                if ((fullpath = fullpath_join(dir->d_fullpath, upath)) == NULL) {
+                    LOG(log_error, logtype_afpd, "getmetadata: fullpath: %s",
+                        strerror(errno));
+                    return AFPERR_MISC;
+                }
+
+                /* get_id() and dir_new() below mint identity from *st:
+                 * with an unfilled stat (name-only bitmaps) that would
+                 * store zero ino/size/dates in the CNID DB and dircache.
+                 * Fill it here. */
+                int name_unoccupied = 0;
+
+                if (!path->st_valid) {
+                    if (ostat(cfrombstr(fullpath), st, vol_syml_opt(vol)) == 0) {
+                        path->st_valid = 1;
+                        path->st_errno = 0;
+                    } else if (adp != NULL && errno == ENOENT) {
+                        /* Only a held fork's request reaches here without
+                         * a stat (name-only bitmaps, no object fd — e.g. a
+                         * v2 resource-fork-only open): the fork outlived
+                         * its path. adp's header was bound to the held
+                         * object when the fork was opened. */
+                        path_live = 0;
+                        name_unoccupied = 1;
+                    } else {
+                        bdestroy(fullpath);
+                        return AFPERR_NOOBJ;
+                    }
+                } else if (path->st_fd) {
+                    /* fd-derived stat: an open fork can outlive its path
+                     * (renamed/deleted by another session). Only a path
+                     * that still names the held object may be minted. */
+                    struct stat pst;
+
+                    if (ostat(cfrombstr(fullpath), &pst, vol_syml_opt(vol)) != 0) {
+                        path_live = 0;
+                        name_unoccupied = (errno == ENOENT);
+                    } else if (pst.st_dev != st->st_dev
+                               || pst.st_ino != st->st_ino) {
+                        /* The name is occupied by a DIFFERENT object */
+                        path_live = 0;
+                    }
+                }
+
+                if (!path_live) {
+                    /* The held object's path is gone. Its CNID may only be
+                     * read: get_id/cnid_add here would rebind the object's
+                     * live DB record to the dead location (and cnid_lookup
+                     * deletes/rewrites on a dev/ino match at another name —
+                     * not a read). The dead path must enter neither the
+                     * dircache nor the DB. */
+                    bdestroy(fullpath);
+                    fullpath = NULL;
+
+                    /* Adouble header id, dev/ino-verified when we have the
+                     * object's stat; header-trusted otherwise (bound at
+                     * fork open) */
+                    if (adp == NULL) {
+                        id = CNID_INVALID;
+                    } else if (path->st_valid) {
+                        id = ad_getid(adp, st->st_dev, st->st_ino, 0,
+                                      vol->v_stamp);
+                    } else {
+                        id = ad_forcegetid(adp);
+                    }
+
+                    if ((id == CNID_INVALID || ntohl(id) < CNID_START)
+                            && name_unoccupied && vol->v_cdb != NULL) {
+                        /* Nothing lives at the name, so a record still
+                         * registered there can only be the held object's.
+                         * With the name occupied by another object this
+                         * read would return the replacement's identity —
+                         * refuse instead. */
+                        AFP_CNID_START("cnid_get");
+                        id = cnid_get(vol->v_cdb, dir->d_did, upath, len);
+                        AFP_CNID_DONE();
+
+                        /* The AFPERR_NOOBJ below is permanent; a backend that
+                         * could not answer has not said the object is gone */
+                        if (id == CNID_INVALID && CNID_ERRNO_IS_BACKEND_FAILURE()) {
+                            LOG(log_warning, logtype_afpd,
+                                "getmetadata(\"%s\"): CNID backend error, errno=0x%x",
+                                upath, CNID_ERRNO());
+                            return AFPERR_MISC;
+                        }
+                    }
+
+                    if (id == CNID_INVALID || ntohl(id) < CNID_START) {
+                        return AFPERR_NOOBJ;
+                    }
+                } else {
+                    id = get_id(vol, adp, st, dir->d_did, upath, len);
+
+                    /* get_id returns a CNID in network byte order, as does the
+                     * ad_getid()/cnid_get() branch above */
+                    if (ntohl(id) < CNID_START) {
+                        LOG(log_error, logtype_afpd,
+                            "getmetadata: get_id failed for \"%s\", invalid id %u, afp_errno=%d (%s)",
+                            upath, id, afp_errno, AfpErr2name(afp_errno));
+                        bdestroy(fullpath);
+                        return afp_errno;
+                    }
+                }
+
+                /* Get macname from unixname first */
+                if (path->m_name == NULL) {
+                    if ((path->m_name = utompath(vol, upath, id, utf8_encoding(obj))) == NULL) {
+                        LOG(log_error, logtype_afpd, "getmetadata: utompath error");
+                        bdestroy(fullpath);
+                        return AFPERR_MISC;
+                    }
+                }
+
+                if (path_live) {
+                    /* Add it to the cache */
+                    LOG(log_debug, logtype_afpd,
+                        "getmetadata: caching: did:%u, \"%s\", cnid:%u",
+                        ntohl(dir->d_did), upath, ntohl(id));
+
+                    /* dir_new takes ownership of fullpath */
+                    if ((cachedfile = dir_new(path->m_name, upath, vol, dir->d_did, id, fullpath,
+                                              st)) == NULL) {
+                        LOG(log_error, logtype_afpd, "getmetadata: error from dir_new");
+                        bdestroy(fullpath);
+                        return AFPERR_MISC;
+                    }
+
+                    if ((dircache_add(vol, cachedfile)) != 0) {
+                        LOG(log_error, logtype_afpd, "getmetadata: fatal dircache error");
+                        dir_free(cachedfile);
+                        return AFPERR_MISC;
+                    }
+
+                    /* Proactively populate AD cache from adp that was just read
+                     * from disk — entry was just created so has no AD data yet */
+                    if (adp && adp->ad_rlen >= 0) {
+                        ad_store_to_cache(adp, cachedfile);
+                    }
+
+                    /* Memoize for later consumers in this request */
+                    path->d_cached = cachedfile;
+                }
+            }
+        } else {
+            id = path->id;
+        }
+
+        if (id == CNID_INVALID) {
+            return afp_errno;
+        }
+
+        if (!path->m_name) {
+            path->m_name = utompath(vol, upath, id, utf8_encoding(vol->v_obj));
+        }
+    }
+
+    /* If this is a ProDOS client, adjust date-time values to match local time */
+    if (obj->afp_version < 30 && (bitmap & 1 << FILPBIT_PDINFO)) {
+        timeoffset = 1;
+    }
+
+    while (bitmap != 0) {
+        while ((bitmap & 1) == 0) {
+            bitmap = bitmap >> 1;
+            bit++;
+        }
+
+        switch (bit) {
+        case FILPBIT_ATTR :
+            if (adp) {
+                ad_getattr(adp, &ashort);
+            } else if (upath && vol_inv_dots(vol) && *upath == '.') {
+                ashort = htons(ATTRBIT_INVISIBLE);
+            } else {
+                ashort = 0;
+            }
+
+            ashort &= ~htons(vol->v_ignattr);
+
+            /*
+             * If this is an AFP 1.1 client we need to set the WriteInhibit
+             * flag if RenameInhibit and/or DeleteInhibit flags are set.
+             */
+            if (obj->afp_version < 20 && (ashort & htons(ATTRBIT_NORENAME)
+                                          || ashort & htons(ATTRBIT_NODELETE))) {
+                ashort |= htons(ATTRBIT_NOWRITE);
+            }
+
+#if 0
+            /* FIXME do we want a visual clue if the file is read only
+             */
+            struct maccess	ma;
+            accessmode(vol, ".", &ma, dir, NULL);
+
+            if ((ma.ma_user & AR_UWRITE)) {
+                accessmode(vol, upath, &ma, dir, st);
+
+                if (!(ma.ma_user & AR_UWRITE)) {
+                    ashort |= htons(ATTRBIT_NOWRITE);
+                }
+            }
+
+#endif
+            memcpy(data, &ashort, sizeof(ashort));
+            data += sizeof(ashort);
+            LOG(log_debug, logtype_afpd, "metadata('%s'): AFP Attributes: %04x",
+                path->u_name, ntohs(ashort));
+            break;
+
+        case FILPBIT_PDID :
+            memcpy(data, &dir->d_did, sizeof(uint32_t));
+            data += sizeof(uint32_t);
+            LOG(log_debug, logtype_afpd, "metadata('%s'):     Parent DID: %u",
+                path->u_name, ntohl(dir->d_did));
+            break;
+
+        case FILPBIT_CDATE :
+            if (!adp || (ad_getdate(adp, AD_DATE_CREATE, &aint) < 0)) {
+                aint = AD_DATE_FROM_UNIX(st->st_mtime);
+            }
+
+            if (timeoffset == 1) {
+                set_utc_offset(&aint, TO_LOCALTIME);
+            }
+
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            break;
+
+        case FILPBIT_MDATE :
+            if (adp && (ad_getdate(adp, AD_DATE_MODIFY, &aint) == 0)) {
+                if (st->st_mtime > AD_DATE_TO_UNIX(aint)) {
+                    aint = AD_DATE_FROM_UNIX(st->st_mtime);
+                }
+            } else {
+                aint = AD_DATE_FROM_UNIX(st->st_mtime);
+            }
+
+            if (timeoffset == 1) {
+                set_utc_offset(&aint, TO_LOCALTIME);
+            }
+
+            memcpy(data, &aint, sizeof(int));
+            data += sizeof(int);
+            break;
+
+        case FILPBIT_BDATE :
+            if (!adp || (ad_getdate(adp, AD_DATE_BACKUP, &aint) < 0)) {
+                aint = AD_DATE_START;
+            }
+
+            if (timeoffset == 1 && aint != AD_DATE_START) {
+                set_utc_offset(&aint, TO_LOCALTIME);
+            }
+
+            memcpy(data, &aint, sizeof(int));
+            data += sizeof(int);
+            break;
+
+        case FILPBIT_FINFO :
+            get_finderinfo(vol, upath, adp, (char *)data, S_ISLNK(st->st_mode));
+            data += ADEDLEN_FINDERI;
+            break;
+
+        case FILPBIT_LNAME :
+            l_nameoff = data;
+            data += sizeof(uint16_t);
+            break;
+
+        case FILPBIT_SNAME :
+            memset(data, 0, sizeof(uint16_t));
+            data += sizeof(uint16_t);
+            break;
+
+        case FILPBIT_FNUM :
+            memcpy(data, &id, sizeof(id));
+            data += sizeof(id);
+            LOG(log_debug, logtype_afpd, "metadata('%s'):           CNID: %u",
+                path->u_name, ntohl(id));
+            break;
+
+        case FILPBIT_DFLEN :
+            if (st->st_size > 0xffffffff) {
+                aint = 0xffffffff;
+            } else {
+                aint = htonl(st->st_size);
+            }
+
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            break;
+
+        case FILPBIT_RFLEN: {
+            off_t rlen;
+
+            if (adp) {
+                if (adp->ad_rlen > 0xffffffff) {
+                    aint = 0xffffffff;
+                } else {
+                    aint = htonl(adp->ad_rlen);
+                }
+            } else {
+                /* Only NO_AD may answer rlen = 0 without a probe;
+                 * UNKNOWN and RFORK_ONLY keep the on-disk fallback. */
+                const struct dir *cachedfile = path_cached_file(path);
+
+                if (cachedfile && cachedfile->dcache_rlen == AD_RLEN_NO_AD) {
+                    rlen = 0;
+                } else {
+                    rlen = ad_reso_size(path->u_name, 0, NULL);
+                }
+
+                if (rlen > 0xffffffff) {
+                    rlen = 0xffffffff;
+                }
+
+                aint = htonl(rlen);
+            }
+
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            break;
+        }
+
+        /* Current client needs ProDOS info block for this file.
+           Use simple heuristic and let the Mac "type" string tell
+           us what the PD file code should be.  Everything gets a
+           subtype of 0x0000 unless the original value was hashed
+           to "pXYZ" when we created it.  See IA, Ver 2.
+           <shirsch@adelphia.net> */
+        case FILPBIT_PDINFO :
+            if (obj->afp_version >= 30) { /* UTF8 name */
+                utf_nameoff = data;
+                data += sizeof(uint16_t);
+                aint = 0;
+                memcpy(data, &aint, sizeof(aint));
+                data += sizeof(aint);
+            } else {
+                if (adp && (ade = ad_entry(adp, ADEID_FINDERI)) != NULL) {
+                    memcpy(fdType, ade, 4);
+
+                    if (memcmp(fdType, "TEXT", 4) == 0) {
+                        achar = '\x04';
+                        ashort = 0x0000;
+                    } else if (memcmp(fdType, "PSYS", 4) == 0) {
+                        achar = '\xff';
+                        ashort = 0x0000;
+                    } else if (memcmp(fdType, "PS16", 4) == 0) {
+                        achar = '\xb3';
+                        ashort = 0x0000;
+                    } else if (memcmp(fdType, "BINA", 4) == 0) {
+                        achar = '\x00';
+                        ashort = 0x0000;
+                    } else if (fdType[0] == 'p') {
+                        achar = fdType[1];
+                        ashort = htons((fdType[3] * 256) + fdType[2]);
+                    } else {
+                        achar = '\x00';
+                        ashort = 0x0000;
+                    }
+                } else {
+                    achar = '\x00';
+                    ashort = 0x0000;
+                }
+
+                *data++ = achar;
+                *data++ = 0;
+                memcpy(data, &ashort, sizeof(ashort));
+                data += sizeof(ashort);
+                memset(data, 0, sizeof(ashort));
+                data += sizeof(ashort);
+            }
+
+            break;
+
+        case FILPBIT_EXTDFLEN:
+            aint = htonl((uint64_t)st->st_size >> 32);
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            aint = htonl(st->st_size);
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            break;
+
+        case FILPBIT_EXTRFLEN:
+            if (adp) {
+                aint = htonl((uint64_t)adp->ad_rlen >> 32);
+                memcpy(data, &aint, sizeof(aint));
+                data += sizeof(aint);
+                aint = htonl(adp->ad_rlen);
+                memcpy(data, &aint, sizeof(aint));
+                data += sizeof(aint);
+            } else {
+                const struct dir *cachedfile = path_cached_file(path);
+                off_t r;
+
+                if (cachedfile && cachedfile->dcache_rlen == AD_RLEN_NO_AD) {
+                    r = 0;
+                } else {
+                    r = ad_reso_size(path->u_name, 0, NULL);
+                }
+
+                int64_t rlen = hton64(r);
+                memcpy(data, &rlen, sizeof(rlen));
+                data += sizeof(rlen);
+            }
+
+            break;
+
+        case FILPBIT_UNIXPR :
+            /* accessmode may change st_mode with ACLs */
+            accessmode(obj, vol, upath, &ma, dir, st);
+            aint = htonl(st->st_uid);
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            aint = htonl(st->st_gid);
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            /* FIXME: ugly hack
+                   type == slnk indicates an OSX style symlink,
+                   we have to add S_IFLNK to the mode, otherwise
+                   10.3 clients freak out. */
+            aint = st->st_mode;
+
+            /*
+             * ad_open() does not initialize adouble header
+             * for symlinks. Hence this should be skipped to
+             * avoid AFP_ASSERT here. Decision was made to
+             * not alter ad_open() behavior so that
+             * improper ops on symlink adoubles will be
+             * more visible (assert).
+             */
+            if (adp && (ad_meta_fileno(adp) != AD_SYMLINK)
+                    && (ade = ad_entry(adp, ADEID_FINDERI)) != NULL) {
+                memcpy(fdType, ade, 4);
+
+                if (memcmp(fdType, "slnk", 4) == 0) {
+                    aint |= S_IFLNK;
+                }
+            }
+
+            aint = htonl(aint);
+            memcpy(data, &aint, sizeof(aint));
+            data += sizeof(aint);
+            *data++ = ma.ma_user;
+            *data++ = ma.ma_world;
+            *data++ = ma.ma_group;
+            *data++ = ma.ma_owner;
+            break;
+
+        default :
+            return AFPERR_BITMAP;
+        }
+
+        bitmap = bitmap >> 1;
+        bit++;
+    }
+
+    if (l_nameoff) {
+        ashort = htons(data - buf);
+        memcpy(l_nameoff, &ashort, sizeof(ashort));
+        data = set_name(vol, data, dir->d_did, path->m_name, id, false);
+    }
+
+    if (utf_nameoff) {
+        ashort = htons(data - buf);
+        memcpy(utf_nameoff, &ashort, sizeof(ashort));
+        data = set_name(vol, data, dir->d_did, path->m_name, id, true);
+    }
+
+    *buflen = data - buf;
+    return AFP_OK;
+}
+
+/* ----------------------- */
+int getfilparams(const AFPObj *obj, struct vol *vol, uint16_t bitmap,
+                 struct path *path,
+                 struct dir *dir, char *buf, size_t *buflen, int skip_fork_check)
+{
+    struct adouble	ad, *adp;
+    int rc = AFP_OK;
+    int flags = 0;
+    LOG(log_debug, logtype_afpd, "getfilparams(\"%s\")", path->u_name);
+    adp = NULL;
+
+    if (PARAM_NEED_ADP(bitmap)) {
+        char *upath;
+        /*
+         * Dont check for and return open fork attributes when enumerating.
+         * This saves a lot of syscalls, the client will hopefully only use the result
+         * in FPGetFileParms where we return the correct value
+         */
+        flags = (!skip_fork_check
+                 && (bitmap & (1 << FILPBIT_ATTR))) ? ADFLAGS_CHECK_OF : 0;
+        adp = of_ad(vol, path, &ad);
+        upath = path->u_name;
+
+        if (adp != &ad) {
+            /* Fork-owned adouble — use directly, skip cache.
+             * Opportunistically populate cache if not yet loaded.
+             * ad_meta_loaded(): a fork open without metadata leaves the
+             * adouble's header zeroed — storing it would flip a negative
+             * sentinel to a bogus positive entry. */
+            struct dir *cachedfile = path_resolve_cached_file(vol, dir, path);
+
+            if (cachedfile && cachedfile->dcache_rlen < 0
+                    && ad_meta_loaded(adp)) {
+                ad_store_to_cache(adp, cachedfile);
+            }
+        } else {
+            /* No open fork — use ad_metadata_cached() */
+            struct dir *cachedfile = path_resolve_cached_file(vol, dir, path);
+            ad_init(&ad, vol);
+
+            if (ad_metadata_cached(upath, flags, &ad, vol, cachedfile, false,
+                                   (path->st_errno == 0) ? &path->st : NULL) < 0) {
+                switch (errno) {
+                case EACCES:
+                    LOG(log_error, logtype_afpd,
+                        "getfilparams(%s): %s: check resource fork permission?",
+                        upath, strerror(errno));
+                    return AFPERR_ACCESS;
+
+                case EIO:
+                    LOG(log_error, logtype_afpd, "getfilparams(%s): bad resource fork", upath);
+
+                /* fall through */
+
+                case ENOENT:
+                default:
+                    adp = NULL;
+                    break;
+                }
+            }
+
+            /* The ad_metadata_cached function handles ad_close() internally */
+        }
+    }
+
+    rc = getmetadata(obj, vol, bitmap, path, dir, buf, buflen, adp);
+    /* No ad_close() needed — handled internally or fork owns lifetime */
+    return rc;
+}
+
+/* ----------------------------- */
+int afp_createfile(AFPObj *obj, char *ibuf, size_t ibuflen _U_, char *rbuf _U_,
+                   size_t *rbuflen)
+{
+    struct adouble	ad;
+    struct vol		*vol;
+    struct dir		*dir;
+    struct ofork        *of = NULL;
+    char		*path, *upath;
+    int			creatf, did, openf, retvalue = AFP_OK;
+    uint16_t		vid;
+    struct path		*s_path;
+    *rbuflen = 0;
+    ibuf++;
+    creatf = (unsigned char) * ibuf++;
+    memcpy(&vid, ibuf, sizeof(vid));
+    ibuf += sizeof(vid);
+
+    if (NULL == (vol = getvolbyvid(vid))) {
+        return AFPERR_PARAM;
+    }
+
+    if (vol->v_flags & AFPVOL_RO) {
+        return AFPERR_VLOCK;
+    }
+
+    memcpy(&did, ibuf, sizeof(did));
+    ibuf += sizeof(did);
+
+    if (NULL == (dir = dirlookup_strict(vol, did))) {
+        LOG(log_error, logtype_afpd,
+            "afp_createfile: dirlookup failed for did:%u, returning afp_errno=%d",
+            ntohl(did), afp_errno);
+        return afp_errno;
+    }
+
+    if (NULL == (s_path = cname(vol, dir, &ibuf))) {
+        LOG(log_error, logtype_afpd,
+            "afp_createfile: cname failed, returning error");
+        return get_afp_errno(AFPERR_PARAM);
+    }
+
+    if (*s_path->m_name == '\0') {
+        return AFPERR_BADTYPE;
+    }
+
+    upath = s_path->u_name;
+    ad_init(&ad, vol);
+
+    /* if upath is deleted we already in trouble anyway */
+    if ((of = of_findname(vol, s_path))) {
+        if (creatf) {
+            return AFPERR_BUSY;
+        } else {
+            return AFPERR_EXIST;
+        }
+    }
+
+    if (creatf) {
+        openf = ADFLAGS_RDWR | ADFLAGS_CREATE | ADFLAGS_TRUNC;
+    } else
+        /* on a soft create, if the file is open then ad_open won't fail
+           because open syscall is not called */
+    {
+        openf = ADFLAGS_RDWR | ADFLAGS_CREATE | ADFLAGS_EXCL;
+    }
+
+    if (ad_open(&ad, upath, ADFLAGS_DF | ADFLAGS_HF | ADFLAGS_NOHF | openf,
+                0666) < 0) {
+        switch (errno) {
+        case EROFS:
+            return AFPERR_VLOCK;
+
+        case ENOENT : /* we were already in 'did folder' so chdir() didn't fail */
+            return AFPERR_NOOBJ;
+
+        case EEXIST : {
+            /* DragonflyBSD remaps EACCES->EEXIST for a denied O_CREAT|O_EXCL
+             * create. Only report AFPERR_EXIST when we can confirm the target
+             * really exists; if lstat() fails for any reason (ENOENT means it
+             * was a remapped denial, EACCES or other means we cannot confirm
+             * existence) treat it as an access denial instead of masking it. */
+            struct stat est;
+
+            if (lstat(upath, &est) != 0) {
+                return AFPERR_ACCESS;
+            }
+
+            return AFPERR_EXIST;
+        }
+
+        case EACCES :
+            return AFPERR_ACCESS;
+
+        case EDQUOT:
+        case ENOSPC :
+            LOG(log_info, logtype_afpd, "afp_createfile: DISK FULL");
+            return AFPERR_DFULL;
+
+        default :
+            return AFPERR_PARAM;
+        }
+    }
+
+    if (ad_meta_fileno(&ad) == -1) {     /* Hard META / HF */
+        /* FIXME with hard create on an existing file, we already
+         * corrupted the data file.
+         */
+        netatalk_unlink(upath);
+        ad_close(&ad, ADFLAGS_DF);
+        return AFPERR_ACCESS;
+    }
+
+    path = s_path->m_name;
+    ad_setname(&ad, path);
+    struct stat st;
+
+    if (lstat(upath, &st) != 0) {
+        LOG(log_error, logtype_afpd, "afp_createfile(\"%s\"): stat: %s",
+            upath, strerror(errno));
+        ad_close(&ad, ADFLAGS_DF | ADFLAGS_HF);
+        return AFPERR_MISC;
+    }
+
+    cnid_t id;
+    size_t upath_len = upath ? strnlen(upath, CNID_MAX_PATH_LEN) : 0;
+
+    if ((id = get_id(vol, &ad, &st, dir->d_did, upath,
+                     (int)upath_len)) == CNID_INVALID) {
+        LOG(log_error, logtype_afpd, "afp_createfile(\"%s\"): CNID error", upath);
+        goto createfile_iderr;
+    }
+
+    (void)ad_setid(&ad, st.st_dev, st.st_ino, id, dir->d_did, vol->v_stamp);
+createfile_iderr:
+    ad_flush(&ad);
+    /* Eagerly create dircache entry with AD metadata pre-populated.
+     * Eliminates per-file getxattr on first enumerate after creation. */
+    {
+        struct dir *cachedfile = dircache_search_by_name(vol, dir,
+                                                         upath, (int)upath_len);
+
+        if (!cachedfile && id != CNID_INVALID) {
+            bstring fullpath = fullpath_join(dir->d_fullpath, upath);
+
+            if (fullpath) {
+                cachedfile = dir_new(path, upath, vol, dir->d_did,
+                                     id, fullpath, &st);
+
+                if (cachedfile) {
+                    if (dircache_add(vol, cachedfile) != 0) {
+                        LOG(log_warning, logtype_afpd,
+                            "afp_createfile: dircache_add failed for \"%s\"",
+                            upath);
+                        dir_free(cachedfile);
+                        cachedfile = NULL;
+                    }
+                } else {
+                    /* dir_new failed — did not take ownership of fullpath, free it */
+                    bdestroy(fullpath);
+                }
+            }
+        }
+
+        if (cachedfile) {
+            ad_store_to_cache(&ad, cachedfile);
+        }
+    }
+    ad_close(&ad, ADFLAGS_DF | ADFLAGS_HF);
+#if defined(WITH_FCE) || defined(WITH_SPOTLIGHT)
+    /* upath is a bare filename and curdir is its parent. */
+    char event_path[MAXPATHLEN + 1];
+    const char *created_path = dir_event_path(event_path, sizeof(event_path),
+                                              curdir, upath);
+#endif
+#ifdef WITH_FCE
+    fce_register(obj, FCE_FILE_CREATE, created_path, NULL);
+#endif /* WITH_FCE */
+#ifdef WITH_SPOTLIGHT
+    sl_index_event(obj, vol, SL_INDEX_FILE_CREATE, created_path, NULL);
+#endif /* WITH_SPOTLIGHT */
+
+    /* Defensive check: curdir may be corrupted by race conditions or cname() failures */
+    if (curdir == NULL) {
+        LOG(log_error, logtype_afpd,
+            "afp_createfile: curdir is NULL after operations, likely due to concurrent deletion or cname() failure");
+        return AFPERR_MISC;
+    }
+
+    /* Send hint to afpd siblings — parent dir ctime changed due to new file creation */
+    ipc_send_cache_hint(obj, vol->v_vid, curdir->d_did, CACHE_HINT_REFRESH);
+    curdir->d_offcnt++;
+    setvoltime(obj, vol);
+    return retvalue;
+}
+
+int afp_setfilparams(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
+                     char *rbuf _U_, size_t *rbuflen)
+{
+    struct vol	*vol;
+    struct dir	*dir;
+    struct path *s_path;
+    int		did, rc;
+    uint16_t	vid, bitmap;
+    *rbuflen = 0;
+    ibuf += 2;
+    memcpy(&vid, ibuf, sizeof(vid));
+    ibuf += sizeof(vid);
+
+    if (NULL == (vol = getvolbyvid(vid))) {
+        return AFPERR_PARAM;
+    }
+
+    if (vol->v_flags & AFPVOL_RO) {
+        return AFPERR_VLOCK;
+    }
+
+    memcpy(&did, ibuf, sizeof(did));
+    ibuf += sizeof(did);
+
+    /* Use strict lookup for parent directory validation (like afp_delete) */
+    if (NULL == (dir = dirlookup_strict(vol, did))) {
+        return afp_errno;
+    }
+
+    memcpy(&bitmap, ibuf, sizeof(bitmap));
+    bitmap = ntohs(bitmap);
+    ibuf += sizeof(bitmap);
+
+    if (NULL == (s_path = cname(vol, dir, &ibuf))) {
+        return get_afp_errno(AFPERR_PARAM);
+    }
+
+    if (path_isadir(s_path)) {
+        /* it's a directory */
+        return AFPERR_BADTYPE;
+    }
+
+    if (s_path->st_errno != 0) {
+        return AFPERR_NOOBJ;
+    }
+
+    /* Validate target FILE inode to detect external replacement (like afp_delete) */
+    struct dir *cachedfile = NULL;
+
+    if (s_path->u_name != NULL) {
+        size_t uname_len = strnlen(s_path->u_name, CNID_MAX_PATH_LEN);
+        cachedfile = dircache_search_by_name(vol, curdir, s_path->u_name, uname_len);
+
+        if (cachedfile != NULL && cachedfile->dcache_ino != s_path->st.st_ino) {
+            /* File was replaced externally - inode mismatch */
+            LOG(log_warning, logtype_afpd,
+                "afp_setfilparams: inode mismatch for \"%s\" (cached:%llu vs current:%llu), file replaced externally",
+                s_path->u_name, (unsigned long long)cachedfile->dcache_ino,
+                (unsigned long long)s_path->st.st_ino);
+            /* Invalidate stale cache entry */
+            dir_remove(vol, cachedfile, 1);  /* Invalid: inode mismatch, file replaced */
+            /* Return error - the file the client knew about no longer exists */
+            return AFPERR_NOOBJ;
+        }
+    }
+
+    if ((intptr_t)ibuf & 1) {
+        ibuf++;
+    }
+
+    if (AFP_OK == (rc = setfilparams(obj, vol, s_path, bitmap, ibuf))) {
+        setvoltime(obj, vol);
+    }
+
+    return rc;
+}
+
+/*
+ * cf AFP3.0.pdf page 252 for change_mdate and change_parent_mdate logic
+ *
+*/
+extern struct path Cur_Path;
+
+int setfilparams(const AFPObj *obj, struct vol *vol,
+                 struct path *path, uint16_t f_bitmap, char *buf)
+{
+    struct adouble	ad, *adp;
+    struct extmap	*em;
+    int			bit, isad = 1, err = AFP_OK;
+    char                *upath;
+    char		*ade = NULL;
+    uint8_t              achar, xyy[4];
+    const uint8_t        *fdType = NULL;
+    uint16_t		ashort = 0;
+    uint16_t		bshort;
+    uint16_t		oshort;
+    uint32_t		aint;
+    uint32_t		upriv = 0;
+    uint16_t           upriv_bit = 0;
+    struct utimbuf	ut;
+    int                 change_mdate = 0;
+    int                 change_parent_mdate = 0;
+    uint32_t                 newdate = 0;
+    struct timeval      tv;
+    uid_t		f_uid;
+    gid_t		f_gid;
+    uint16_t           bitmap = f_bitmap;
+    uint32_t           cdate, bdate;
+    uint8_t              finder_buf[32];
+    int symlinked = S_ISLNK(path->st.st_mode);
+    int fp;
+    ssize_t len;
+    char symbuf[MAXPATHLEN + 1];
+    int                 timeoffset = 0;
+    LOG(log_debug9, logtype_afpd, "begin setfilparams:");
+
+    if (path == NULL) {
+        return AFPERR_PARAM;
+    }
+
+    adp = of_ad(vol, path, &ad);
+    upath = path->u_name;
+
+    if (!vol_unix_priv(vol) && check_access(obj, vol, upath, OPENACC_WR) < 0) {
+        return AFPERR_ACCESS;
+    }
+
+    /* with unix priv maybe we have to change adouble file priv first */
+    bit = 0;
+
+    /* If this is a ProDOS client, adjust date-time values to match UTC time */
+    if (obj->afp_version < 30 && (bitmap & 1 << FILPBIT_PDINFO)) {
+        timeoffset = 1;
+    }
+
+    while (bitmap != 0) {
+        while ((bitmap & 1) == 0) {
+            bitmap = bitmap >> 1;
+            bit++;
+        }
+
+        switch (bit) {
+        case FILPBIT_ATTR :
+
+            /* Preserve file dates during a GS/OS folder copy */
+            if (obj->afp_version >= 30) {
+                change_mdate = 1;
+            }
+
+            memcpy(&ashort, buf, sizeof(ashort));
+            buf += sizeof(ashort);
+            break;
+
+        case FILPBIT_CDATE :
+            change_mdate = 1;
+            memcpy(&cdate, buf, sizeof(cdate));
+            buf += sizeof(cdate);
+
+            if (timeoffset == 1) {
+                set_utc_offset(&cdate, TO_UTC);
+            }
+
+            break;
+
+        case FILPBIT_MDATE :
+            memcpy(&newdate, buf, sizeof(newdate));
+            buf += sizeof(newdate);
+
+            if (timeoffset == 1) {
+                set_utc_offset(&newdate, TO_UTC);
+            }
+
+            break;
+
+        case FILPBIT_BDATE :
+            change_mdate = 1;
+            memcpy(&bdate, buf, sizeof(bdate));
+            buf += sizeof(bdate);
+
+            if (timeoffset == 1 && bdate != AD_DATE_START) {
+                set_utc_offset(&bdate, TO_UTC);
+            }
+
+            break;
+
+        case FILPBIT_FINFO :
+            change_mdate = 1;
+
+            if (memcmp(buf, "slnkrhap", 8) == 0
+                    && !(S_ISLNK(path->st.st_mode))
+                    && !(vol->v_flags & AFPVOL_FOLLOWSYM)) {
+                /* request to turn this into a symlink */
+                if ((fp = open(path->u_name, O_RDONLY)) == -1) {
+                    err = AFPERR_MISC;
+                    goto setfilparam_done;
+                }
+
+                len = read(fp, symbuf, MAXPATHLEN);
+                close(fp);
+
+                if (!(len > 0)) {
+                    err = AFPERR_MISC;
+                    goto setfilparam_done;
+                }
+
+                symbuf[len] = 0;
+
+                if (!symlink_target_safe(vol, path->u_name, symbuf)) {
+                    err = AFPERR_ACCESS;
+                    goto setfilparam_done;
+                }
+
+                err = check_delete_inhibit(vol, -1, path->u_name);
+
+                if (err != AFP_OK) {
+                    goto setfilparam_done;
+                }
+
+                if (replace_with_symlink(path->u_name, symbuf) != 0) {
+                    err = AFPERR_MISC;
+                    goto setfilparam_done;
+                }
+
+                of_stat(vol, path);
+
+                /* Invalidate stale dircache entry: new symlink has new inode */
+                if (path->u_name != NULL) {
+                    size_t uname_len = strnlen(path->u_name, CNID_MAX_PATH_LEN);
+                    struct dir *stale = dircache_search_by_name(
+                                            vol, curdir, path->u_name, uname_len);
+
+                    if (stale != NULL) {
+                        dir_remove(vol, stale, 0);
+                    }
+                }
+
+                symlinked = 1;
+                /* File replaced by symlink — remove stale cache entry */
+                {
+                    size_t upath_slen = strnlen(upath, CNID_MAX_PATH_LEN);
+                    struct dir *stale = dircache_search_by_name(vol, curdir,
+                                                                upath, upath_slen);
+
+                    if (stale) {
+                        dir_remove(vol, stale, 0);
+                    }
+                }
+            }
+
+            memcpy(finder_buf, buf, 32);
+            buf += 32;
+            break;
+
+        case FILPBIT_UNIXPR :
+            if (!vol_unix_priv(vol)) {
+                /* this volume doesn't use unix priv */
+                err = AFPERR_BITMAP;
+                bitmap = 0;
+                break;
+            }
+
+            change_mdate = 1;
+            change_parent_mdate = 1;
+            memcpy(&aint, buf, sizeof(aint));
+            f_uid = ntohl(aint);
+            buf += sizeof(aint);
+            memcpy(&aint, buf, sizeof(aint));
+            f_gid = ntohl(aint);
+            buf += sizeof(aint);
+            setfilowner(vol, f_uid, f_gid, path);
+            memcpy(&upriv, buf, sizeof(upriv));
+            buf += sizeof(upriv);
+            upriv = ntohl(upriv);
+
+            if (upriv & S_IWUSR) {
+                setfilunixmode(vol, path, upriv);
+            } else {
+                /* do it later */
+                upriv_bit = 1;
+            }
+
+            break;
+
+        case FILPBIT_PDINFO :
+            if (obj->afp_version < 30) { /* else it's UTF8 name */
+                achar = *buf;
+                buf += 2;
+
+                /* Keep special case to support crlf translations */
+                if ((unsigned int) achar == 0x04) {
+                    fdType = (uint8_t *)"TEXT";
+                    buf += 2;
+                } else {
+                    xyy[0] = (uint8_t) 'p';
+                    xyy[1] = achar;
+                    xyy[3] = *buf++;
+                    xyy[2] = *buf++;
+                    fdType = xyy;
+                }
+
+                break;
+            }
+
+        /* fallthrough */
+        default :
+            err = AFPERR_BITMAP;
+            /* break while loop */
+            bitmap = 0;
+            break;
+        }
+
+        bitmap = bitmap >> 1;
+        bit++;
+    }
+
+    /* second try with adouble open
+    */
+    if (ad_open(adp, upath, ADFLAGS_HF | ADFLAGS_RDWR | ADFLAGS_CREATE, 0666) < 0) {
+        LOG(log_debug, logtype_afpd, "setfilparams: ad_open_metadata error: %s",
+            strerror(errno));
+
+        /*
+         * For some things, we don't need an adouble header:
+         * - change of modification date
+         * - UNIX privs (Bug-ID #2863424)
+         */
+        if (!symlinked && f_bitmap & ~(1 << FILPBIT_MDATE | 1 << FILPBIT_UNIXPR)) {
+            LOG(log_debug, logtype_afpd, "setfilparams: need adouble access");
+            return AFPERR_ACCESS;
+        }
+
+        LOG(log_debug, logtype_afpd,
+            "setfilparams: no adouble perms, but only FILPBIT_MDATE and/or FILPBIT_UNIXPR");
+        isad = 0;
+    } else if (ad_get_MD_flags(adp) & O_CREAT) {
+        ad_setname(adp, path->m_name);
+        cnid_t id;
+        size_t upath_len = upath ? strnlen(upath, CNID_MAX_PATH_LEN) : 0;
+
+        if ((id = get_id(vol, adp, &path->st, curdir->d_did, upath,
+                         (int)upath_len)) == CNID_INVALID) {
+            LOG(log_error, logtype_afpd, "afp_createfile(\"%s\"): CNID error", upath);
+            return AFPERR_MISC;
+        }
+
+        (void)ad_setid(adp, path->st.st_dev, path->st.st_ino, id, curdir->d_did,
+                       vol->v_stamp);
+    }
+
+    bit = 0;
+    bitmap = f_bitmap;
+
+    while (bitmap != 0) {
+        while ((bitmap & 1) == 0) {
+            bitmap = bitmap >> 1;
+            bit++;
+        }
+
+        switch (bit) {
+        case FILPBIT_ATTR :
+            if (isad == 0) {
+                break;
+            }
+
+            ad_getattr(adp, &bshort);
+            oshort = bshort;
+
+            /*
+             * AFP 1.1 clients need to also set or clear RenameInhibit
+             * and DeleteInhibit bits alongside WriteInhibit.
+             */
+            if (obj->afp_version < 20 && (ntohs(ashort) & ATTRBIT_NOWRITE)) {
+                ashort |= htons(ATTRBIT_NORENAME | ATTRBIT_NODELETE);
+            }
+
+            if (ntohs(ashort) & ATTRBIT_SETCLR) {
+                ashort &= ~htons(vol->v_ignattr);
+                bshort |= htons(ntohs(ashort) & ~ATTRBIT_SETCLR);
+            } else {
+                bshort &= ~ashort;
+            }
+
+            if ((bshort & htons(ATTRBIT_INVISIBLE)) != (oshort & htons(
+                                                            ATTRBIT_INVISIBLE))) {
+                change_parent_mdate = 1;
+            }
+
+            ad_setattr(adp, bshort);
+            break;
+
+        case FILPBIT_CDATE :
+            if (isad == 0) {
+                break;
+            }
+
+            ad_setdate(adp, AD_DATE_CREATE, cdate);
+            break;
+
+        case FILPBIT_MDATE :
+            break;
+
+        case FILPBIT_BDATE :
+            if (isad == 0) {
+                break;
+            }
+
+            ad_setdate(adp, AD_DATE_BACKUP, bdate);
+            break;
+
+        case FILPBIT_FINFO :
+            if (isad == 0) {
+                break;
+            }
+
+            ade = ad_entry(adp, ADEID_FINDERI);
+
+            if (ade == NULL) {
+                LOG(log_debug, logtype_afpd, "setfilparams(\"%s\"): invalid FinderInfo",
+                    path->u_name);
+                break;
+            }
+
+            if (default_type(ade)
+                    && (
+                        ((em = getextmap(path->m_name)) &&
+                         !memcmp(finder_buf, em->em_type, sizeof(em->em_type)) &&
+                         !memcmp(finder_buf + 4, em->em_creator, sizeof(em->em_creator)))
+                        || ((em = getdefextmap()) &&
+                            !memcmp(finder_buf, em->em_type, sizeof(em->em_type)) &&
+                            !memcmp(finder_buf + 4, em->em_creator, sizeof(em->em_creator)))
+                    )) {
+                memcpy(finder_buf, ufinderi, 8);
+            }
+
+            memcpy(ade, finder_buf, 32);
+            break;
+
+        case FILPBIT_UNIXPR :
+            if (upriv_bit) {
+                setfilunixmode(vol, path, upriv);
+            }
+
+            break;
+
+        case FILPBIT_PDINFO :
+            if (isad == 0) {
+                break;
+            }
+
+            if (obj->afp_version < 30) { /* else it's UTF8 name */
+                if ((ade = ad_entry(adp, ADEID_FINDERI)) != NULL) {
+                    memcpy(ade, fdType, 4);
+                    memcpy(ade + 4, "pdos", 4);
+                }
+
+                break;
+            }
+
+        /* fallthrough */
+        default :
+            err = AFPERR_BITMAP;
+            goto setfilparam_done;
+        }
+
+        bitmap = bitmap >> 1;
+        bit++;
+    }
+
+setfilparam_done:
+
+    if (change_mdate && newdate == 0 && gettimeofday(&tv, NULL) == 0) {
+        newdate = AD_DATE_FROM_UNIX(tv.tv_sec);
+    }
+
+    if (newdate) {
+        if (isad) {
+            ad_setdate(adp, AD_DATE_MODIFY, newdate);
+        }
+
+        if (upath) {
+            ut.actime = ut.modtime = AD_DATE_TO_UNIX(newdate);
+            utime(upath, &ut);
+        }
+    }
+
+    /* Acquire cache pointer BEFORE ad_flush to avoid ctime race.
+     * Skip for symlinks — file-to-symlink conversion invalidates AD. */
+    struct dir *cached = NULL;
+
+    if (!symlinked && upath) {
+        cached = dircache_search_by_name(vol, curdir, upath, strnlen(upath,
+            CNID_MAX_PATH_LEN));
+    }
+
+    if (isad) {
+        ad_flush(adp);
+
+        /* Refresh AD cache after writing metadata */
+        if (cached) {
+            struct stat post_st;
+
+            if (ostat(upath, &post_st, 0) == 0) {
+                dir_modify(vol, cached, &(struct dir_modify_args) {
+                    .flags = DCMOD_STAT | DCMOD_AD,
+                    .st = &post_st,
+                    .adp = adp,
+                });
+            }
+        }
+
+        ad_close(adp, ADFLAGS_HF);
+    }
+
+    if (change_parent_mdate && gettimeofday(&tv, NULL) == 0) {
+        newdate = AD_DATE_FROM_UNIX(tv.tv_sec);
+        bitmap = 1 << FILPBIT_MDATE;
+        setdirparams(vol, &Cur_Path, bitmap, (char *)&newdate);
+    }
+
+    /* Send hint to afpd siblings — file metadata changed (FinderInfo, dates, attributes).
+     * Fallback to cnid_get() when object isn't in our local dircache -
+     * may still be cached by sibling processes even if we never enumerated it. */
+    if (vol) {
+        cnid_t hint_cnid = cached ? cached->d_did : CNID_INVALID;
+
+        if (hint_cnid == CNID_INVALID && upath && curdir) {
+            size_t ulen = strnlen(upath, CNID_MAX_PATH_LEN);
+            hint_cnid = cnid_get(vol->v_cdb, curdir->d_did, upath, ulen);
+        }
+
+        if (hint_cnid != CNID_INVALID) {
+            ipc_send_cache_hint(obj, vol->v_vid, hint_cnid, CACHE_HINT_REFRESH);
+        }
+    }
+
+    LOG(log_debug9, logtype_afpd, "end setfilparams:");
+    return err;
+}
+
+/*!
+ * @brief Rename a file, including its resource fork and mac name.
+ *
+ * renamefile and copyfile take the old and new unix pathnames
+ * and the new mac name.
+ *
+ * @param vol         volume structure
+ * @param ddir        dest dir structure
+ * @param sdir_fd     source dir fd to which src path is relative (for openat et al semantics)
+ *                    passing -1 means this is not used, src path is a full path
+ * @param src         the source path
+ * @param dst         the dest filename in current dir
+ * @param newname     the dest mac name
+ * @param adp         adouble struct of src file, if open, or & zeroed one
+ *
+ */
+int renamefile(struct vol *vol, struct dir *ddir, int sdir_fd, char *src,
+               char *dst, char *newname, struct adouble *adp)
+{
+    int		rc;
+    LOG(log_debug, logtype_afpd,
+        "renamefile: src[%d, \"%s\"] -> dst[\"%s\"]", sdir_fd, src, dst);
+    /* Cache cleanup is handled by the caller (moveandrename) via dir_modify() */
+
+    if (unix_rename(sdir_fd, src, -1, dst) < 0) {
+        switch (errno) {
+        case ENOENT :
+            return AFPERR_NOOBJ;
+
+        case EPERM:
+        case EACCES :
+            return AFPERR_ACCESS;
+
+        case EROFS:
+            return AFPERR_VLOCK;
+
+        case EXDEV :			/* Cross device move -- try copy */
+
+            /* NOTE: with open file it's an error because after the copy we will
+             * get two files, it's fixable for our process (eg reopen the new file, get the
+             * locks, and so on. But it doesn't solve the case with a second process
+             */
+            if (adp->ad_open_forks) {
+                /* FIXME  warning in syslog so admin'd know there's a conflict ?*/
+                return AFPERR_OLOCK; /* little lie */
+            }
+
+            if (AFP_OK != (rc = copyfile(vol, vol, ddir, sdir_fd, src, dst, newname,
+                                         NULL, 0))) {
+                /* on error copyfile delete dest */
+                return rc;
+            }
+
+            return deletefile(vol, sdir_fd, src, 0, NULL);
+
+        default :
+            return AFPERR_PARAM;
+        }
+    }
+
+    if (vol->vfs->vfs_renamefile(vol, sdir_fd, src, dst) < 0) {
+        int err;
+        err = errno;
+
+        /* try to undo the data fork rename,
+         * we know we are on the same device
+         */
+        if (err) {
+            unix_rename(-1, dst, sdir_fd, src);
+
+            /* return the first error */
+            switch (err) {
+            case ENOENT :
+                return AFPERR_NOOBJ;
+
+            case EPERM:
+            case EACCES :
+                return AFPERR_ACCESS ;
+
+            case EROFS:
+                return AFPERR_VLOCK;
+
+            default :
+                return AFPERR_PARAM ;
+            }
+        }
+    }
+
+    /* don't care if we can't open the newly renamed resource fork */
+    if (ad_open(adp, dst, ADFLAGS_HF | ADFLAGS_RDWR) == 0) {
+        ad_setname(adp, newname);
+        ad_flush(adp);
+        ad_close(adp, ADFLAGS_HF);
+    }
+
+    return AFP_OK;
+}
+
+/*!
+   convert a Mac long name to an utf8 name
+*/
+size_t mtoUTF8(const struct vol *vol, const char *src, size_t srclen,
+               char *dest, size_t destlen)
+{
+    size_t    outlen;
+
+    if ((size_t) -1 == (outlen = convert_string(vol->v_maccharset, CH_UTF8_MAC, src,
+                                                srclen, dest, destlen))) {
+        return -1;
+    }
+
+    return outlen;
+}
+
+/* ---------------- */
+int copy_path_name(const struct vol *vol, char *newname, char *ibuf)
+{
+    char        type = *ibuf;
+    size_t      plen = 0;
+    uint16_t   len16;
+    uint32_t   hint;
+
+    if (type != 2 && !(vol->v_obj->afp_version >= 30 && type == 3)) {
+        return -1;
+    }
+
+    ibuf++;
+
+    switch (type) {
+    case 2:
+        if ((plen = (unsigned char) * ibuf++) != 0) {
+            if (vol->v_obj->afp_version >= 30) {
+                /* convert it to UTF8
+                */
+                if ((plen = mtoUTF8(vol, ibuf, plen, newname, AFPOBJ_TMPSIZ)) == (size_t) -1) {
+                    return -1;
+                }
+            } else {
+                strncpy(newname, ibuf, plen);
+                newname[plen] = '\0';
+            }
+
+            if (strlen(newname) != plen) {
+                /* there's \0 in newname, e.g. it's a pathname not
+                 * only a filename.
+                */
+                return -1;
+            }
+        }
+
+        break;
+
+    case 3:
+        memcpy(&hint, ibuf, sizeof(hint));
+        ibuf += sizeof(hint);
+        memcpy(&len16, ibuf, sizeof(len16));
+        ibuf += sizeof(len16);
+        plen = ntohs(len16);
+
+        if (plen) {
+            if (plen > AFPOBJ_TMPSIZ) {
+                return -1;
+            }
+
+            strncpy(newname, ibuf, plen);
+            newname[plen] = '\0';
+
+            if (strlen(newname) != plen) {
+                return -1;
+            }
+        }
+
+        break;
+    }
+
+    return plen;
+}
+
+/* -----------------------------------
+*/
+int afp_copyfile(AFPObj *obj, char *ibuf, size_t ibuflen _U_, char *rbuf _U_,
+                 size_t *rbuflen)
+{
+    struct vol	*s_vol, *d_vol;
+    struct dir	*dir;
+    char	*newname;
+    char	*p;
+    char	*upath = NULL;
+    struct path *s_path;
+    uint32_t	sdid, ddid;
+    int         err = AFP_OK;
+    int         retvalue = AFP_OK;
+    uint16_t	svid, dvid;
+    struct adouble ad, *adp;
+    int denyreadset;
+    *rbuflen = 0;
+    ibuf += 2;
+    memcpy(&svid, ibuf, sizeof(svid));
+    ibuf += sizeof(svid);
+
+    if (NULL == (s_vol = getvolbyvid(svid))) {
+        return AFPERR_PARAM;
+    }
+
+    memcpy(&sdid, ibuf, sizeof(sdid));
+    ibuf += sizeof(sdid);
+
+    if (NULL == (dir = dirlookup(s_vol, sdid))) {
+        return afp_errno;
+    }
+
+    memcpy(&dvid, ibuf, sizeof(dvid));
+    ibuf += sizeof(dvid);
+    memcpy(&ddid, ibuf, sizeof(ddid));
+    ibuf += sizeof(ddid);
+
+    if (NULL == (d_vol = getvolbyvid(dvid))) {
+        return AFPERR_PARAM;
+    }
+
+    if (NULL == (s_path = cname(s_vol, dir, &ibuf))) {
+        return get_afp_errno(AFPERR_PARAM);
+    }
+
+    if (path_isadir(s_path)) {
+        return AFPERR_BADTYPE;
+    }
+
+    /* A held source must reuse its fds: never ad_open/ad_close a second handle
+     * onto the live of->of_ad.  A transient close can strand the holder's
+     * process-owned POSIX locks and perturbs the shared refcount; of_get_locks
+     * follows the same rule.  A not-held adp is a private throwaway. */
+    const struct ofork *of = of_findname(s_vol, s_path);
+    int held = (of != NULL);
+    adp = of_ad(s_vol, s_path, &ad);
+
+    if (!held) {
+        if (ad_open(adp, s_path->u_name,
+                    ADFLAGS_DF | ADFLAGS_HF | ADFLAGS_NOHF | ADFLAGS_RDONLY
+                    | ADFLAGS_SETSHRMD) < 0) {
+            return AFPERR_DENYCONF;
+        }
+    } else if (!(ad_data_fileno(adp) >= 0 || ad_data_fileno(adp) == AD_SYMLINK)) {
+        /* held with no usable data fd: copy_fork reads it, and a transient open
+         * would strand the holder's locks - refuse.  Test the fd directly (like
+         * of_get_locks), not ad_data_open(): on EA the base fd is valid with
+         * ad_data_refcount == 0. */
+        return AFPERR_DENYCONF;
+    }
+
+#ifdef HAVE_FSHARE_T
+
+    /* Only for a freshly-opened source: on a held fd this would plant an
+     * uninitialized-f_id reservation (released only by the !held close below)
+     * over the holder's own fork_setmode reservation. */
+    if (!held) {
+        fshare_t shmd;
+        shmd.f_access = F_RDACC;
+        shmd.f_deny = F_NODNY;
+
+        if (fcntl(ad_data_fileno(adp), F_SHARE, &shmd) != 0) {
+            retvalue = AFPERR_DENYCONF;
+            goto copy_exit;
+        }
+
+        if (ad_rsrc_open(adp) && fcntl(ad_reso_fileno(adp), F_SHARE, &shmd) != 0) {
+            retvalue = AFPERR_DENYCONF;
+            goto copy_exit;
+        }
+    }
+
+#endif
+    denyreadset = (ad_testlock(adp, ADEID_DFORK, AD_FILELOCK_DENY_RD) != 0 ||
+                   ad_testlock(adp, ADEID_RFORK, AD_FILELOCK_DENY_RD) != 0);
+
+    if (denyreadset) {
+        retvalue = AFPERR_DENYCONF;
+        goto copy_exit;
+    }
+
+    newname = obj->newtmp;
+    strlcpy(newname, s_path->m_name, AFPOBJ_TMPSIZ + 1);
+    p = ctoupath(s_vol, curdir, newname);
+
+    if (!p) {
+        retvalue = AFPERR_PARAM;
+        goto copy_exit;
+    }
+
+    if (d_vol->v_flags & AFPVOL_RO) {
+        retvalue = AFPERR_VLOCK;
+        goto copy_exit;
+    }
+
+    /* Strict validate dest parent to ensure copy to correct location */
+    if (NULL == (dir = dirlookup_strict(d_vol, ddid))) {
+        retvalue = afp_errno;
+        goto copy_exit;
+    }
+
+    if ((s_path = cname(d_vol, dir, &ibuf)) == NULL) {
+        retvalue = get_afp_errno(AFPERR_NOOBJ);
+        goto copy_exit;
+    }
+
+    if (*s_path->m_name != '\0') {
+        retvalue = path_error(s_path, AFPERR_NOOBJ);
+        goto copy_exit;
+    }
+
+    /* one of the handful of places that knows about the path type */
+    if (copy_path_name(d_vol, newname, ibuf) < 0) {
+        retvalue = AFPERR_PARAM;
+        goto copy_exit;
+    }
+
+    /* Defensive check: curdir may be corrupted by race conditions or cname() failures */
+    if (curdir == NULL) {
+        LOG(log_error, logtype_afpd,
+            "afp_copyfile: curdir is NULL after cname(), likely due to concurrent deletion");
+        retvalue = AFPERR_MISC;
+        goto copy_exit;
+    }
+
+    /* newname is always only a filename so curdir *is* its
+     * parent folder
+     */
+    if (NULL == (upath = mtoupath(d_vol, newname, curdir->d_did,
+                                  utf8_encoding(d_vol->v_obj)))) {
+        retvalue = AFPERR_PARAM;
+        goto copy_exit;
+    }
+
+    if ((err = copyfile(s_vol, d_vol, curdir, -1, p, upath, newname, adp,
+                        held)) < 0) {
+        retvalue = err;
+        goto copy_exit;
+    }
+
+    curdir->d_offcnt++;
+    setvoltime(obj, d_vol);
+copy_exit:
+
+    if (upath && err == AFP_OK) {
+#if defined(WITH_FCE) || defined(WITH_SPOTLIGHT)
+        /* upath is a bare filename and curdir is its parent. */
+        char event_path[MAXPATHLEN + 1];
+        const char *dstpath = dir_event_path(event_path, sizeof(event_path),
+                                             curdir, upath);
+#endif
+#ifdef WITH_FCE
+        fce_register(obj, FCE_FILE_CREATE, dstpath, NULL);
+#endif /* WITH_FCE */
+#ifdef WITH_SPOTLIGHT
+        sl_index_event(obj, d_vol, SL_INDEX_FILE_CREATE, dstpath, NULL);
+#endif /* WITH_SPOTLIGHT */
+        /* Send hint to afpd siblings — dest parent dir ctime changed due to copy */
+        ipc_send_cache_hint(obj, d_vol->v_vid, curdir->d_did, CACHE_HINT_REFRESH);
+    }
+
+    if (!held) {
+        ad_close(adp, ADFLAGS_DF | ADFLAGS_HF | ADFLAGS_SETSHRMD);
+    }
+
+    return retvalue;
+}
+
+/*!
+ * @note if newname is NULL (from directory.c) we don't want to copy the resource fork.
+ * because we are doing it elsewhere.
+ * currently if newname is NULL then adp is NULL.
+ */
+int copyfile(struct vol *s_vol,
+             struct vol *d_vol,
+             struct dir *d_dir,
+             int sfd,
+             char *src,
+             char *dst,
+             char *newname,
+             struct adouble *adp,
+             int held)
+{
+    struct adouble	ads, add;
+    int			err = 0;
+    int                 adflags;
+    int                 stat_result;
+    struct stat         st;
+    LOG(log_debug, logtype_afpd, "copyfile(sfd:%d,s:'%s',d:'%s',n:'%s')",
+        sfd, src, dst, newname);
+
+    if (adp == NULL) {
+        ad_init(&ads, s_vol);
+        adp = &ads;
+    }
+
+    /* The rfork is copied entirely by vfs_copyfile() below (the rfork EA via
+     * the EA loop, or the ._/.AppleDouble sidecar via copy_file), which does
+     * its own ENOENT-tolerated source probe.  Opening the rfork on the ad
+     * handles here would only duplicate that probe and pre-create an empty
+     * dest rfork for the vfs copy to overwrite, so the ad handles carry just
+     * the data fork and metadata. */
+    adflags = ADFLAGS_DF | ADFLAGS_HF | ADFLAGS_NOHF;
+
+    /* not held: private handle, so ad_open/close is safe.  A held source
+     * reuses its fds instead — never ad_open/close onto of->of_ad. */
+    if (!held && ad_openat(adp, sfd, src, adflags | ADFLAGS_RDONLY) < 0) {
+        err = errno;
+        goto done;
+    }
+
+    if (!ad_meta_open(adp)) {
+        adflags &= ~ADFLAGS_HF;
+    }
+
+    /* saving stat exit code, thus saving us on one more stat later on */
+    stat_result = fstat(ad_data_fileno(adp), &st);
+
+    if (stat_result < 0) {
+        /* unlikely but if fstat fails, the default file mode will be 0666. */
+        st.st_mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH;
+    }
+
+    ad_init(&add, d_vol);
+
+    if (ad_open(&add, dst, adflags | ADFLAGS_RDWR | ADFLAGS_CREATE | ADFLAGS_EXCL,
+                st.st_mode | S_IRUSR | S_IWUSR) < 0) {
+        err = errno;
+
+        if (!held) {
+            ad_close(adp, adflags);
+        }
+
+        if (EEXIST != err) {
+            /* dst ownership is not certain here (the create failed for a
+             * non-EEXIST reason, or dst appeared via a race), so the conflict
+             * check governs the cleanup unlink: if it reports the object as
+             * held or unreadable, do not remove it — log and leave it. */
+            int dret = deletefile(d_vol, -1, dst, 0, NULL);
+
+            if (dret != AFP_OK && dret != AFPERR_NOOBJ) {
+                LOG(log_error, logtype_afpd,
+                    "copyfile('%s'): could not remove partial destination: %d",
+                    dst, dret);
+            }
+
+            goto done;
+        }
+
+        return AFPERR_EXIST;
+    }
+
+    size_t copybuf_len = 0;
+    uint8_t *copybuf = NULL;
+
+    if (s_vol->v_obj->proto == AFPPROTO_DSI) {
+        copybuf = s_vol->v_obj->dsi->commands;
+        copybuf_len = s_vol->v_obj->dsi->server_quantum;
+    }
+
+    if (copy_fork(ADEID_DFORK, &add, adp,
+                  copybuf,
+                  copybuf_len) != 0) {
+        err = errno;
+        LOG(log_error, logtype_afpd, "copyfile('%s'): copy_fork: %s", src,
+            strerror(errno));
+    } else if (d_vol->vfs->vfs_copyfile(d_vol, sfd, src, dst) != AFP_OK) {
+        err = errno;
+        LOG(log_error, logtype_afpd, "copyfile('%s'): vfs_copyfile: %s", src,
+            strerror(errno));
+    }
+
+    if (ad_meta_open(&add)) {
+        if (ad_meta_open(adp)) {
+            if (ad_copy_header(&add, adp) != 0) {
+                if (err == 0) {
+                    err = EIO;
+                }
+
+                goto error;
+            }
+        }
+
+        ad_setname(&add, dst);
+        cnid_t id;
+        struct stat stdest;
+
+        if (fstat(ad_meta_fileno(&add), &stdest) != 0) {
+            err = errno;
+            goto error;
+        }
+
+        if ((id = get_id(d_vol, &add, &stdest, d_dir->d_did, dst,
+                         strlen(dst))) == CNID_INVALID) {
+            err = EINVAL;
+            goto error;
+        }
+
+        (void)ad_setid(&add, stdest.st_dev, stdest.st_ino, id, d_dir->d_did,
+                       d_vol->v_stamp);
+        ad_flush(&add);
+    }
+
+error:
+
+    if (!held) {
+        ad_close(adp, adflags);
+    }
+
+    if (ad_close(&add, adflags) < 0) {
+        err = errno;
+    }
+
+    if (err) {
+        /* dst is the server's own freshly-created file (the CREATE|EXCL open
+         * above succeeded, so nothing pre-existed).  Log if the conflict check
+         * refuses (e.g. a peer raced an open on it), so a stranded temp file is
+         * diagnosable rather than silent. */
+        int dret = deletefile(d_vol, -1, dst, 0, NULL);
+
+        if (dret != AFP_OK && dret != AFPERR_NOOBJ) {
+            LOG(log_error, logtype_afpd,
+                "copyfile('%s'): could not remove failed-copy destination: %d",
+                dst, dret);
+        }
+    } else if (stat_result == 0) {
+        /* set dest modification date to src date */
+        struct utimbuf	ut;
+        ut.actime = ut.modtime = st.st_mtime;
+        utime(dst, &ut);
+        /* FIXME netatalk doesn't use resource fork file date
+         * but maybe we should set its modtime too.
+        */
+    }
+
+done:
+
+    switch (err) {
+    case 0:
+        return AFP_OK;
+
+    case EDQUOT:
+    case EFBIG:
+    case ENOSPC:
+        LOG(log_info, logtype_afpd, "copyfile: DISK FULL");
+        return AFPERR_DFULL;
+
+    case ENOENT:
+        return AFPERR_NOOBJ;
+
+    case EACCES:
+        return AFPERR_ACCESS;
+
+    case EROFS:
+        return AFPERR_VLOCK;
+
+    case EIO:
+        return AFPERR_MISC;
+    }
+
+    return AFPERR_PARAM;
+}
+
+
+/* -----------------------------------
+   vol: not NULL delete cnid entry. then we are in curdir and file is a only filename
+   checkAttrib:   1 check kFPDeleteInhibitBit (deletefile called by afp_delete)
+   idp:           in: caller-resolved CNID (must come from an inode-validated
+                  dircache entry) or CNID_INVALID to resolve here after the
+                  unlink; out: the CNID that was deleted. NULL when the caller
+                  has neither.
+
+   NODELETE check -> one conflict GET -> policy -> unlink -> CNID/dircache
+   cleanup (afp_delete only).
+
+   The conflict read goes through of_get_locks(), which reuses a held fork's fd
+   instead of opening+closing a transient one, so it never drops a lock this child
+   holds on the target inode.  The unlink itself needs no fd.
+*/
+
+/*!
+ * @note dirfd can be used for unlinkat semantics
+ */
+int deletefile(const struct vol *vol, int dirfd, char *file, int checkAttrib,
+               cnid_t *idp)
+{
+    struct path  dpath = {0};
+    int          df_locked = 0, rf_locked = 0;
+    uint16_t     band_held = 0;
+    int          err = AFP_OK;
+
+    if (file == NULL) {
+        LOG(log_error, logtype_afpd, "deletefile: file parameter is NULL");
+        return AFPERR_PARAM;
+    }
+
+    LOG(log_debug, logtype_afpd, "deletefile('%s')", file);
+    /* of_get_locks() stats this fresh (of_findname/at), resolving "do we hold a
+     * fork on this inode?" and reporting a missing target as OF_LOCKS_NOENT. */
+    dpath.u_name = file;
+
+    /* --- NODELETE / kFPDeleteInhibitBit (afp_delete only) --- */
+    if (checkAttrib) {
+        err = check_delete_inhibit(vol, dirfd, file);
+
+        if (err != AFP_OK) {
+            return err;
+        }
+    }
+
+    /* --- one conflict GET: data + rfork content + full band ---
+     * try_root = 1 always: the band is the server's own bookkeeping, so even the
+     * checkAttrib==0 overwrite callers read it as root (the unlink still runs as
+     * the user).  Fail closed on an indeterminate read. */
+    switch (of_get_locks(vol, dirfd, &dpath,
+                         1, 0, 0,        /* data content: whole data zone */
+                         1, 0, 0,        /* rfork content: whole rfork zone */
+                         ALL_BAND_BITS, 1,
+                         &df_locked, &rf_locked, &band_held)) {
+    case OF_LOCKS_NOENT:
+        return AFPERR_NOOBJ;
+
+    case OF_LOCKS_ERROR:
+        /* indeterminate lock state -> refuse, never unlink.  AFPERR_ACCESS is the
+         * client-visible code for the dominant EACCES cause; the log keeps the
+         * rarer causes (a hard F_GETLK error, a held ofork with no data fd)
+         * diagnosable. */
+        LOG(log_error, logtype_afpd,
+            "deletefile('%s'): conflict GET indeterminate (could not read lock "
+            "state); refusing delete with AFPERR_ACCESS", file);
+        return AFPERR_ACCESS;
+
+    default:                       /* OF_LOCKS_OK */
+        break;
+    }
+
+    /* Delete-blocking policy: an open is just an open — no OPEN_* marker
+     * blocks, whatever its access mode or holder.  Only declared claims
+     * refuse: deny modes (DELETE_BLOCKING_BAND_BITS) and content byte-range
+     * locks.  Matches SMB/Samba share-mode semantics, where an existing
+     * handle's READ/WRITE access never blocks a delete.
+     *
+     * Deleting under a peer's open is safe: the peer child's fds stay valid
+     * on the unlinked inode (POSIX semantics — reads/writes complete, close
+     * works), its oforks and refnums are untouched, and only the directory
+     * entry is gone.  Nothing is invalidated in the holder's session. */
+    if (df_locked || rf_locked || (band_held & DELETE_BLOCKING_BAND_BITS)) {
+        /* F_GETLK never reports this process's own locks, so the holder is
+         * another process: a peer session's child or a foreign locker. */
+        LOG(log_note, logtype_afpd,
+            "deletefile('%s'): refused (AFPERR_BUSY): cross-process claim:"
+            "%s%s band 0x%03x (blocking 0x%03x)", file,
+            df_locked ? " [data lock]" : "",
+            rf_locked ? " [rsrc lock]" : "",
+            band_held, band_held & DELETE_BLOCKING_BAND_BITS);
+        return AFPERR_BUSY;
+    }
+
+    /* checkAttrib is last in the && so the unlink is never short-circuited away
+     * for the rename/copy-overwrite callers. */
+    if (!(err = vol->vfs->vfs_deletefile(vol, dirfd, file))
+            && !(err = netatalk_unlinkat(dirfd, file))
+            && checkAttrib) {
+        struct dir *cachedfile;
+        cnid_t      id = idp ? *idp : CNID_INVALID;
+
+        if (id == CNID_INVALID) {
+            AFP_CNID_START("cnid_get");
+            id = cnid_get(vol->v_cdb, curdir->d_did, file, strlen(file));
+            AFP_CNID_DONE();
+        }
+
+        if (id) {
+            AFP_CNID_START("cnid_delete");
+            cnid_delete(vol->v_cdb, id);
+            AFP_CNID_DONE();
+        }
+
+        if (idp) {
+            *idp = id;
+        }
+
+        AFP_ASSERT(file != NULL);
+        cachedfile = dircache_search_by_name(vol, curdir, file,
+                                             strnlen(file, CNID_MAX_PATH_LEN));
+
+        if (cachedfile) {
+            dir_remove(vol, cachedfile, 0);  /* User-initiated delete cleanup */
+        }
+    }
+
+    return err;
+}
+
+/*! @returns a file id */
+int afp_createid(AFPObj *obj _U_, char *ibuf, size_t ibuflen _U_, char *rbuf,
+                 size_t *rbuflen)
+{
+    struct stat         *st;
+    struct vol		*vol;
+    struct dir		*dir;
+    char		*upath;
+    int                 len;
+    cnid_t		did, id;
+    u_short		vid;
+    struct path         *s_path;
+    *rbuflen = 0;
+    ibuf += 2;
+    memcpy(&vid, ibuf, sizeof(vid));
+    ibuf += sizeof(vid);
+
+    if (NULL == (vol = getvolbyvid(vid))) {
+        return AFPERR_PARAM;
+    }
+
+    if (vol->v_cdb == NULL || !(vol->v_cdb->cnid_db_flags & CNID_FLAG_PERSISTENT)) {
+        return AFPERR_NOOP;
+    }
+
+    if (vol->v_flags & AFPVOL_RO) {
+        return AFPERR_VLOCK;
+    }
+
+    memcpy(&did, ibuf, sizeof(did));
+    ibuf += sizeof(did);
+
+    if (NULL == (dir = dirlookup(vol, did))) {
+        return afp_errno;
+    }
+
+    if (NULL == (s_path = cname(vol, dir, &ibuf))) {
+        return get_afp_errno(AFPERR_NOOBJ);
+    }
+
+    if (path_isadir(s_path)) {
+        return AFPERR_BADTYPE;
+    }
+
+    upath = s_path->u_name;
+
+    switch (s_path->st_errno) {
+    case 0:
+        /* success */
+        break;
+
+    case EPERM:
+    case EACCES:
+        return AFPERR_ACCESS;
+
+    case ENOENT:
+        return AFPERR_NOOBJ;
+
+    default:
+        return AFPERR_PARAM;
+    }
+
+    st = &s_path->st;
+    len = upath ? (int)strnlen(upath, CNID_MAX_PATH_LEN) : 0;
+    AFP_CNID_START("cnid_lookup");
+    id = cnid_lookup(vol->v_cdb, st, did, upath, len);
+    AFP_CNID_DONE();
+
+    if (id) {
+        memcpy(rbuf, &id, sizeof(id));
+        *rbuflen = sizeof(id);
+        return AFPERR_EXISTID;
+    }
+
+    if ((id = get_id(vol, NULL, st, did, upath, len)) != CNID_INVALID) {
+        memcpy(rbuf, &id, sizeof(id));
+        *rbuflen = sizeof(id);
+        return AFP_OK;
+    }
+
+    return afp_errno;
+}
+
+/* ------------------------------- */
+struct reenum {
+    struct vol *vol;
+    cnid_t     did;
+};
+
+static int reenumerate_loop(struct dirent *de, char *mname _U_, void *data)
+{
+    struct path   path;
+    struct reenum *param = data;
+    struct vol    *vol = param->vol;
+    cnid_t        did  = param->did;
+    cnid_t	  aint;
+
+    if (ostat(de->d_name, &path.st, vol_syml_opt(vol)) < 0) {
+        return 0;
+    }
+
+    /* update or add to cnid */
+    AFP_CNID_START("cnid_add");
+    /* Errors ignored, except a table reset: it invalidates every CNID this
+     * session holds, so it is reported */
+    aint = cnid_add(vol->v_cdb, &path.st, did, de->d_name, strlen(de->d_name), 0);
+    AFP_CNID_DONE();
+
+    if (aint == CNID_INVALID && CNID_ERRNO() == CNID_ERR_RESET) {
+        cnid_volume_reset(vol);
+        /* Continuing would mint reseeded CNIDs — values the client already
+         * holds for other objects — into a reply sent before the deferred
+         * exit. */
+        return -1;
+    }
+
+    return 0;
+}
+
+/* --------------------
+ * Ok the db is out of synch with the dir.
+ * but if it's a deleted file we don't want to do it again and again.
+ */
+static int
+reenumerate_id(struct vol *vol, char *name, struct dir *dir)
+{
+    int             ret;
+    struct reenum   data;
+    struct stat     st;
+
+    if (vol->v_cdb == NULL) {
+        return -1;
+    }
+
+    /* FIXME use of_statdir ? */
+    if (ostat(name, &st, vol_syml_opt(vol))) {
+        return -1;
+    }
+
+    if (dirreenumerate(dir, &st)) {
+        /* we already did it once and the dir haven't been modified */
+        return dir->d_offcnt;
+    }
+
+    data.vol = vol;
+    data.did = dir->d_did;
+
+    if ((ret = for_each_dirent(vol, name, reenumerate_loop, (void *)&data)) >= 0) {
+        setdiroffcnt(curdir, &st,  ret);
+        dir->d_flags |= DIRF_CNID;
+    }
+
+    return ret;
+}
+
+/*!
+   resolve a file id */
+int afp_resolveid(AFPObj *obj, char *ibuf, size_t ibuflen _U_, char *rbuf,
+                  size_t *rbuflen)
+{
+    struct vol		*vol;
+    struct dir		*dir;
+    char		*upath;
+    struct path         path;
+    int                 err, retry = 0;
+    size_t		buflen;
+    cnid_t		id, cnid;
+    uint16_t		vid, bitmap;
+    static char buffer[12 + MAXPATHLEN + 1];
+    int len = 12 + MAXPATHLEN + 1;
+    *rbuflen = 0;
+    ibuf += 2;
+    memcpy(&vid, ibuf, sizeof(vid));
+    ibuf += sizeof(vid);
+
+    if (NULL == (vol = getvolbyvid(vid))) {
+        return AFPERR_PARAM;
+    }
+
+    if (vol->v_cdb == NULL || !(vol->v_cdb->cnid_db_flags & CNID_FLAG_PERSISTENT)) {
+        return AFPERR_NOOP;
+    }
+
+    memcpy(&id, ibuf, sizeof(id));
+    ibuf += sizeof(id);
+    cnid = id;
+
+    if (!id) {
+        /* some MacOS versions after a catsearch do a *lot* of afp_resolveid with 0 */
+        return AFPERR_NOID;
+    }
+
+retry:
+    AFP_CNID_START("cnid_resolve");
+    upath = cnid_resolve(vol->v_cdb, &id, buffer, len);
+    AFP_CNID_DONE();
+
+    if (upath == NULL) {
+        /* The AFPERR_NOID below is permanent; a backend that could not answer
+         * has not said the id is unknown */
+        if (CNID_ERRNO_IS_BACKEND_FAILURE()) {
+            LOG(log_warning, logtype_afpd,
+                "afp_resolveid(%u): CNID backend error, errno=0x%x", ntohl(cnid),
+                CNID_ERRNO());
+            return AFPERR_MISC;
+        }
+
+        /* was AFPERR_BADID, but help older Macs */
+        return AFPERR_NOID;
+    }
+
+    if (NULL == (dir = dirlookup(vol, id))) {
+        /* dirlookup sets AFPERR_MISC when the backend could not answer; the
+         * AFPERR_NOID below is permanent */
+        if (afp_errno == AFPERR_MISC) {
+            return AFPERR_MISC;
+        }
+
+        /* idem AFPERR_PARAM */
+        return AFPERR_NOID;
+    }
+
+    if (movecwd(vol, dir) < 0) {
+        switch (errno) {
+        case EACCES:
+        case EPERM:
+            return AFPERR_ACCESS;
+
+        case ENOENT:
+            return AFPERR_NOID;
+
+        default:
+            return AFPERR_PARAM;
+        }
+    }
+
+    memset(&path, 0, sizeof(path));
+    path.u_name = upath;
+
+    if (of_stat(vol, &path) < 0) {
+#ifdef ESTALE
+
+        /* with nfs and our working directory is deleted */
+        if (errno == ESTALE) {
+            errno = ENOENT;
+        }
+
+#endif
+
+        if (errno == ENOENT && !retry) {
+            /* cnid db is out of sync, reenumerate the directory and update ids */
+            if (reenumerate_id(vol, ".", dir) < 0) {
+                /* The table was reset: a retry would resolve this CNID against
+                 * refilled rows and return another object's metadata */
+                return AFPERR_NOID;
+            }
+
+            id = cnid;
+            retry = 1;
+            goto retry;
+        }
+
+        switch (errno) {
+        case EACCES:
+        case EPERM:
+            return AFPERR_ACCESS;
+
+        case ENOENT:
+            return AFPERR_NOID;
+
+        default:
+            return AFPERR_PARAM;
+        }
+    }
+
+    /* directories are bad */
+    if (S_ISDIR(path.st.st_mode)) {
+        /* OS9 and OSX don't return the same error code  */
+        return (obj->afp_version >= 30) ? AFPERR_NOID : AFPERR_BADTYPE;
+    }
+
+    memcpy(&bitmap, ibuf, sizeof(bitmap));
+    bitmap = ntohs(bitmap);
+
+    if (NULL == (path.m_name = utompath(vol, upath, cnid, utf8_encoding(obj)))) {
+        return AFPERR_NOID;
+    }
+
+    path.id = cnid;
+
+    if (AFP_OK != (err = getfilparams(obj, vol, bitmap, &path, curdir,
+                                      rbuf + sizeof(bitmap), &buflen, 0))) {
+        return err;
+    }
+
+    *rbuflen = buflen + sizeof(bitmap);
+    memcpy(rbuf, ibuf, sizeof(bitmap));
+    return AFP_OK;
+}
+
+/* ------------------------------ */
+int afp_deleteid(AFPObj *obj _U_, char *ibuf, size_t ibuflen _U_,
+                 char *rbuf _U_, size_t *rbuflen)
+{
+    struct stat         st;
+    struct vol		*vol;
+    struct dir		*dir;
+    char                *upath;
+    int                 err;
+    cnid_t		id;
+    cnid_t		fileid;
+    u_short		vid;
+    static char buffer[12 + MAXPATHLEN + 1];
+    int len = 12 + MAXPATHLEN + 1;
+    *rbuflen = 0;
+    ibuf += 2;
+    memcpy(&vid, ibuf, sizeof(vid));
+    ibuf += sizeof(vid);
+
+    if (NULL == (vol = getvolbyvid(vid))) {
+        return AFPERR_PARAM;
+    }
+
+    if (vol->v_cdb == NULL || !(vol->v_cdb->cnid_db_flags & CNID_FLAG_PERSISTENT)) {
+        return AFPERR_NOOP;
+    }
+
+    if (vol->v_flags & AFPVOL_RO) {
+        return AFPERR_VLOCK;
+    }
+
+    memcpy(&id, ibuf, sizeof(id));
+    ibuf += sizeof(id);
+    fileid = id;
+    AFP_CNID_START("cnid_resolve");
+    upath = cnid_resolve(vol->v_cdb, &id, buffer, len);
+    AFP_CNID_DONE();
+
+    if (upath == NULL) {
+        /* A backend that could not answer has not said the id is unknown */
+        if (CNID_ERRNO_IS_BACKEND_FAILURE()) {
+            LOG(log_warning, logtype_afpd,
+                "afp_deleteid(%u): CNID backend error, errno=0x%x", ntohl(fileid),
+                CNID_ERRNO());
+            return AFPERR_MISC;
+        }
+
+        return AFPERR_NOID;
+    }
+
+    if (NULL == (dir = dirlookup(vol, id))) {
+        if (afp_errno == AFPERR_NOOBJ) {
+            err = AFPERR_NOOBJ;
+            goto delete;
+        }
+
+        /* dirlookup sets AFPERR_MISC when the backend could not answer; the
+         * AFPERR_PARAM below is permanent */
+        if (afp_errno == AFPERR_MISC) {
+            return AFPERR_MISC;
+        }
+
+        return AFPERR_PARAM;
+    }
+
+    err = AFP_OK;
+
+    if ((movecwd(vol, dir) < 0) || (ostat(upath, &st, vol_syml_opt(vol)) < 0)) {
+        switch (errno) {
+        case EACCES:
+        case EPERM:
+            return AFPERR_ACCESS;
+#ifdef ESTALE
+
+        case ESTALE:
+#endif
+        case ENOENT:
+            /* still try to delete the id */
+            err = AFPERR_NOOBJ;
+            break;
+
+        default:
+            return AFPERR_PARAM;
+        }
+    } else if (S_ISDIR(st.st_mode)) { /* directories are bad */
+        return AFPERR_BADTYPE;
+    }
+
+delete:
+    AFP_CNID_START("cnid_delete");
+
+    if (cnid_delete(vol->v_cdb, fileid)) {
+        AFP_CNID_DONE();
+
+        /* The CNID_ERR_* values have no arm in the switch below */
+        if (CNID_ERRNO_IS_BACKEND_FAILURE()) {
+            LOG(log_warning, logtype_afpd,
+                "afp_deleteid(%u): CNID backend error, errno=0x%x", ntohl(fileid),
+                CNID_ERRNO());
+            return AFPERR_MISC;
+        }
+
+        switch (errno) {
+        case EROFS:
+            return AFPERR_VLOCK;
+
+        case EPERM:
+        case EACCES:
+            return AFPERR_ACCESS;
+
+        default:
+            return AFPERR_PARAM;
+        }
+    }
+
+    AFP_CNID_DONE();
+    return err;
+}
+
+/* ------------------------------ */
+static struct adouble *find_adouble(const AFPObj *obj, struct vol *vol,
+                                    struct path *path, struct ofork **of, struct adouble *adp)
+{
+    int             ret;
+
+    if (path->st_errno) {
+        switch (path->st_errno) {
+        case ENOENT:
+            afp_errno = AFPERR_NOID;
+            break;
+
+        case EPERM:
+        case EACCES:
+            afp_errno = AFPERR_ACCESS;
+            break;
+
+        default:
+            afp_errno = AFPERR_PARAM;
+            break;
+        }
+
+        return NULL;
+    }
+
+    /* we use file_access both for legacy Mac perm and
+     * for unix privilege, rename will take care of folder perms
+    */
+    if (file_access(obj, vol, path, OPENACC_WR) < 0) {
+        afp_errno = AFPERR_ACCESS;
+        return NULL;
+    }
+
+    if ((*of = of_findname(vol, path))) {
+        /* reuse struct adouble so it won't break locks */
+        adp = (*of)->of_ad;
+    } else {
+        ret = ad_open(adp, path->u_name, ADFLAGS_HF | ADFLAGS_RDWR);
+
+        /* META and HF */
+        if (!ret && ad_reso_fileno(adp) != -1
+                && !(adp->ad_resource_fork.adf_flags & (O_RDWR | O_WRONLY))) {
+            /* from AFP spec.
+             * The user must have the Read & Write privilege for both files in order to use this command.
+             */
+            ad_close(adp, ADFLAGS_HF);
+            afp_errno = AFPERR_ACCESS;
+            return NULL;
+        }
+    }
+
+    return adp;
+}
+
+#define APPLETEMP ".AppleTempXXXXXX"
+
+int afp_exchangefiles(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
+                      char *rbuf _U_, size_t *rbuflen)
+{
+    struct stat         srcst, destst;
+    struct vol		*vol;
+    struct dir		*dir, *sdir;
+    char		*spath, temp[17], *p;
+    char                *supath, *upath;
+    struct path         *path;
+    int                 err;
+    int                 fd;
+    struct adouble	ads;
+    struct adouble	add;
+    struct adouble	*adsp = NULL;
+    struct adouble	*addp = NULL;
+    struct ofork	*s_of = NULL;
+    struct ofork	*d_of = NULL;
+    int                 crossdev;
+    unsigned int        slen;
+    unsigned int        dlen;
+    uint32_t		sid, did;
+    uint16_t		vid;
+    *rbuflen = 0;
+    ibuf += 2;
+    memcpy(&vid, ibuf, sizeof(vid));
+    ibuf += sizeof(vid);
+
+    if (NULL == (vol = getvolbyvid(vid))) {
+        return AFPERR_PARAM;
+    }
+
+    if (vol->v_flags & AFPVOL_RO) {
+        return AFPERR_VLOCK;
+    }
+
+    /* source and destination dids */
+    memcpy(&sid, ibuf, sizeof(sid));
+    ibuf += sizeof(sid);
+    memcpy(&did, ibuf, sizeof(did));
+    ibuf += sizeof(did);
+
+    /* source file - use strict validation for parent directory */
+    if (NULL == (dir = dirlookup_strict(vol, sid))) {
+        return afp_errno;
+    }
+
+    if (NULL == (path = cname(vol, dir, &ibuf))) {
+        return get_afp_errno(AFPERR_NOOBJ);
+    }
+
+    if (path_isadir(path)) {
+        /* it's a dir */
+        return AFPERR_BADTYPE;
+    }
+
+    /* save some stuff */
+    srcst = path->st;
+    sdir = curdir;
+    spath = obj->oldtmp;
+    supath = obj->newtmp;
+    strlcpy(spath, path->m_name, AFPOBJ_TMPSIZ + 1);
+    /* this is for the cnid changing */
+    strlcpy(supath, path->u_name, AFPOBJ_TMPSIZ + 1);
+    p = absupath(vol, sdir, supath);
+
+    if (!p) {
+        /* pathname too long */
+        return AFPERR_PARAM ;
+    }
+
+    ad_init(&ads, vol);
+
+    if (!(adsp = find_adouble(obj, vol, path, &s_of, &ads))) {
+        return afp_errno;
+    }
+
+    /* Validate source file inode against cache to detect external replacement */
+    struct dir *cached_src = NULL;
+
+    if (supath != NULL) {
+        size_t supath_len = strnlen(supath, CNID_MAX_PATH_LEN);
+        cached_src = dircache_search_by_name(vol, sdir, supath, supath_len);
+    }
+
+    if (cached_src && cached_src->dcache_ino != srcst.st_ino) {
+        LOG(log_warning, logtype_afpd,
+            "afp_exchangefiles: source file inode mismatch (cached:%llu vs current:%llu), file replaced externally",
+            (unsigned long long)cached_src->dcache_ino,
+            (unsigned long long)srcst.st_ino);
+        /* Invalidate stale cache entry */
+        dir_remove(vol, cached_src, 1);  /* Invalid: inode mismatch, file replaced */
+
+        /* Clean up source adouble */
+        if (!s_of && adsp && ad_meta_fileno(adsp) != -1) {
+            ad_close(adsp, ADFLAGS_HF);
+        }
+
+        return AFPERR_NOOBJ;
+    }
+
+    /* ***** from here we may have resource fork open **** */
+    /* look for the source cnid. if it doesn't exist, don't worry about
+     * it. */
+    slen = supath ? (unsigned int)strnlen(supath, CNID_MAX_PATH_LEN) : 0;
+    AFP_CNID_START("cnid_lookup");
+    sid = cnid_lookup(vol->v_cdb, &srcst, sdir->d_did, supath, slen);
+    AFP_CNID_DONE();
+
+    /* A backend that could not answer is not "no CNID recorded": the id swap
+     * below is the point of the call */
+    if (sid == CNID_INVALID && CNID_ERRNO_IS_BACKEND_FAILURE()) {
+        LOG(log_warning, logtype_afpd,
+            "afp_exchangefiles(\"%s\"): CNID backend error, errno=0x%x",
+            supath ? supath : "(null)", CNID_ERRNO());
+        err = AFPERR_MISC;
+        goto err_exchangefile;
+    }
+
+    /* destination file - use strict validation for parent directory */
+    if (NULL == (dir = dirlookup_strict(vol, did))) {
+        err = afp_errno;
+        goto err_exchangefile;
+    }
+
+    if (NULL == (path = cname(vol, dir, &ibuf))) {
+        err = get_afp_errno(AFPERR_NOOBJ);
+        goto err_exchangefile;
+    }
+
+    if (path_isadir(path)) {
+        err = AFPERR_BADTYPE;
+        goto err_exchangefile;
+    }
+
+    /* FPExchangeFiles is the only call that can return the SameObj
+     * error */
+    if ((curdir == sdir) && strcmp(spath, path->m_name) == 0) {
+        err = AFPERR_SAMEOBJ;
+        goto err_exchangefile;
+    }
+
+    ad_init(&add, vol);
+
+    if (!(addp = find_adouble(obj, vol, path, &d_of, &add))) {
+        err = afp_errno;
+        goto err_exchangefile;
+    }
+
+    destst = path->st;
+    /* Validate dest file inode against cache to detect external replacement */
+    struct dir *cached_dest = NULL;
+
+    if (path->u_name != NULL) {
+        size_t dest_uname_len = strnlen(path->u_name, CNID_MAX_PATH_LEN);
+        cached_dest = dircache_search_by_name(vol, curdir, path->u_name,
+                                              dest_uname_len);
+    }
+
+    if (cached_dest && cached_dest->dcache_ino != destst.st_ino) {
+        LOG(log_warning, logtype_afpd,
+            "afp_exchangefiles: dest file inode mismatch (cached:%llu vs current:%llu), file replaced externally",
+            (unsigned long long)cached_dest->dcache_ino,
+            (unsigned long long)destst.st_ino);
+        /* Invalidate stale cache entry */
+        dir_remove(vol, cached_dest, 1);  /* Invalid: inode mismatch, file replaced */
+
+        /* Clean up both adoubles before returning */
+        if (!s_of && adsp && ad_meta_fileno(adsp) != -1) {
+            ad_close(adsp, ADFLAGS_HF);
+        }
+
+        if (!d_of && addp && ad_meta_fileno(addp) != -1) {
+            ad_close(addp, ADFLAGS_HF);
+        }
+
+        err = AFPERR_NOOBJ;
+        goto err_exchangefile;
+    }
+
+    /* they are not on the same device and at least one is open
+     * FIXME broken for for crossdev and adouble v2
+     * return an error
+    */
+    crossdev = (srcst.st_dev != destst.st_dev);
+
+    if (/* (d_of || s_of)  && */ crossdev) {
+        err = AFPERR_MISC;
+        goto err_exchangefile;
+    }
+
+    /* look for destination id. */
+    upath = path->u_name;
+
+    if (!upath) {
+        err = AFPERR_MISC;
+        goto err_exchangefile;
+    }
+
+    dlen = (unsigned int)strnlen(upath, CNID_MAX_PATH_LEN);
+    AFP_CNID_START("cnid_lookup");
+    did = cnid_lookup(vol->v_cdb, &destst, curdir->d_did, upath, dlen);
+    AFP_CNID_DONE();
+
+    /* As for the source above: a backend that could not answer is not
+     * "no CNID recorded" */
+    if (did == CNID_INVALID && CNID_ERRNO_IS_BACKEND_FAILURE()) {
+        LOG(log_warning, logtype_afpd,
+            "afp_exchangefiles(\"%s\"): CNID backend error, errno=0x%x",
+            upath, CNID_ERRNO());
+        err = AFPERR_MISC;
+        goto err_exchangefile;
+    }
+
+    /* construct a temp name.
+     * NOTE: the temp file will be in the dest file's directory. it
+     * will also be inaccessible from AFP. */
+    memcpy(temp, APPLETEMP, sizeof(APPLETEMP));
+
+    if ((fd = mkstemp(temp)) == -1) {
+        err = AFPERR_MISC;
+        goto err_exchangefile;
+    }
+
+    close(fd);
+
+    /* now, quickly rename the file. we error if we can't. */
+    if ((err = renamefile(vol, curdir, -1, p, temp, temp, adsp)) != AFP_OK) {
+        goto err_exchangefile;
+    }
+
+    of_rename(vol, s_of, sdir, spath, curdir, temp);
+
+    /* rename destination to source */
+    if ((err = renamefile(vol, curdir, -1, upath, p, spath, addp)) != AFP_OK) {
+        goto err_src_to_tmp;
+    }
+
+    of_rename(vol, d_of, curdir, path->m_name, sdir, spath);
+
+    /* rename temp to destination */
+    if ((err = renamefile(vol, curdir, -1, temp, upath, path->m_name,
+                          adsp)) != AFP_OK) {
+        goto err_dest_to_src;
+    }
+
+    of_rename(vol, s_of, curdir, temp, curdir, path->m_name);
+
+    /*
+     * id's need switching. src -> dest and dest -> src.
+     * we need to re-stat() if it was a cross device copy.
+     */
+    if (sid) {
+        AFP_CNID_START("cnid_delete");
+        cnid_delete(vol->v_cdb, sid);
+        AFP_CNID_DONE();
+    }
+
+    if (did) {
+        AFP_CNID_START("cnid_delete");
+        cnid_delete(vol->v_cdb, did);
+        AFP_CNID_DONE();
+    }
+
+    if ((did && ((crossdev && ostat(upath, &srcst, vol_syml_opt(vol)) < 0) ||
+                 cnid_update(vol->v_cdb, did, &srcst, curdir->d_did, upath, dlen) < 0))
+            ||
+            (sid && ((crossdev && ostat(p, &destst, vol_syml_opt(vol)) < 0) ||
+                     cnid_update(vol->v_cdb, sid, &destst, sdir->d_did, supath, slen) < 0))
+       ) {
+        /* The CNID_ERR_* values have no arm in the switch below, and both rows
+         * are already deleted at this point */
+        if (CNID_ERRNO_IS_BACKEND_FAILURE()) {
+            LOG(log_warning, logtype_afpd,
+                "afp_exchangefiles: CNID backend error updating ids, errno=0x%x",
+                CNID_ERRNO());
+            err = AFPERR_MISC;
+            goto err_temp_to_dest;
+        }
+
+        switch (errno) {
+        case EPERM:
+        case EACCES:
+            err = AFPERR_ACCESS;
+            break;
+
+        default:
+            err = AFPERR_PARAM;
+        }
+
+        goto err_temp_to_dest;
+    }
+
+    if (ad_meta_open(adsp) || ad_meta_open(addp)) {
+        struct adouble adtmp;
+        bool opened_ads = false;
+        bool opened_add = false;
+        ad_init(&adtmp, vol);
+        ad_init_offsets(&adtmp);
+
+        if (!ad_meta_open(adsp)) {
+            /* RDWR: this block rewrites the metadata header (ad_flush only
+             * persists when the fd carries O_RDWR). */
+            if (ad_open(adsp, p, ADFLAGS_HF | ADFLAGS_RDWR) != 0) {
+                err = AFPERR_MISC;
+                goto err_temp_to_dest;
+            }
+
+            opened_ads = true;
+        }
+
+        if (!ad_meta_open(addp)) {
+            if (ad_open(addp, upath, ADFLAGS_HF | ADFLAGS_RDWR) != 0) {
+                err = AFPERR_MISC;
+
+                if (opened_ads) {
+                    ad_close(adsp, ADFLAGS_HF);
+                }
+
+                goto err_temp_to_dest;
+            }
+
+            opened_add = true;
+        }
+
+        if (ad_copy_header(&adtmp, adsp) != 0) {
+            err = AFPERR_MISC;
+
+            if (opened_ads) {
+                ad_close(adsp, ADFLAGS_HF);
+            }
+
+            if (opened_add) {
+                ad_close(addp, ADFLAGS_HF);
+            }
+
+            goto err_temp_to_dest;
+        }
+
+        if (ad_copy_header(adsp, addp) != 0) {
+            err = AFPERR_MISC;
+
+            if (opened_ads) {
+                ad_close(adsp, ADFLAGS_HF);
+            }
+
+            if (opened_add) {
+                ad_close(addp, ADFLAGS_HF);
+            }
+
+            goto err_temp_to_dest;
+        }
+
+        if (ad_copy_header(addp, &adtmp) != 0) {
+            err = AFPERR_MISC;
+
+            if (opened_ads) {
+                ad_close(adsp, ADFLAGS_HF);
+            }
+
+            if (opened_add) {
+                ad_close(addp, ADFLAGS_HF);
+            }
+
+            goto err_temp_to_dest;
+        }
+
+        ad_flush(adsp);
+        ad_flush(addp);
+
+        if (opened_ads) {
+            ad_close(adsp, ADFLAGS_HF);
+        }
+
+        if (opened_add) {
+            ad_close(addp, ADFLAGS_HF);
+        }
+    }
+
+    /* FIXME: we should switch resource fork too */
+
+    /* here we need to reopen if crossdev */
+    if (sid && ad_setid(addp, destst.st_dev, destst.st_ino,  sid, sdir->d_did,
+                        vol->v_stamp)) {
+        ad_flush(addp);
+    }
+
+    if (did && ad_setid(adsp, srcst.st_dev, srcst.st_ino,  did, curdir->d_did,
+                        vol->v_stamp)) {
+        ad_flush(adsp);
+    }
+
+    /* change perms, src gets dest perm and vice versa */
+    become_root();
+    /*
+     * we need to exchange ACL entries as well
+     */
+#if 0
+    exchange_acls(vol, p, upath);
+#endif
+    path->st = srcst;
+    path->st_valid = 1;
+    path->st_errno = 0;
+    path->m_name = NULL;
+    path->u_name = upath;
+    setfilunixmode(vol, path, destst.st_mode);
+    setfilowner(vol, destst.st_uid, destst.st_gid, path);
+    path->st = destst;
+    path->st_valid = 1;
+    path->st_errno = 0;
+    path->u_name = p;
+    setfilunixmode(vol, path, srcst.st_mode);
+    setfilowner(vol, srcst.st_uid, srcst.st_gid, path);
+    unbecome_root();
+    err = AFP_OK;
+    goto err_exchangefile;
+    /* all this stuff is so that we can unwind a failed operation
+     * properly. */
+err_temp_to_dest:
+    /* rename dest to temp */
+    renamefile(vol, curdir, -1, upath, temp, temp, adsp);
+    of_rename(vol, s_of, curdir, upath, curdir, temp);
+err_dest_to_src:
+    /* rename source back to dest */
+    renamefile(vol, curdir, -1, p, upath, path->m_name, addp);
+    of_rename(vol, d_of, sdir, spath, curdir, path->m_name);
+err_src_to_tmp:
+    /* rename temp back to source */
+    renamefile(vol, curdir, -1, temp, p, spath, adsp);
+    of_rename(vol, s_of, curdir, temp, sdir, spath);
+err_exchangefile:
+
+    if (!s_of && adsp && ad_meta_fileno(adsp) != -1) {   /* META */
+        ad_close(adsp, ADFLAGS_HF);
+    }
+
+    if (!d_of && addp && ad_meta_fileno(addp) != -1) {  /* META */
+        ad_close(addp, ADFLAGS_HF);
+    }
+
+    struct dir *cached;
+
+    if ((cached = dircache_search_by_did(vol, sid)) != NULL) {
+        (void)dir_remove(vol, cached, 0);  /* Cleanup after exchange operation */
+    }
+
+    if ((cached = dircache_search_by_did(vol, did)) != NULL) {
+        (void)dir_remove(vol, cached, 0);  /* Cleanup after exchange operation */
+    }
+
+    /* Send hint to afpd siblings — both exchanged files need refresh */
+    ipc_send_cache_hint(obj, vol->v_vid, sid, CACHE_HINT_REFRESH);
+    ipc_send_cache_hint(obj, vol->v_vid, did, CACHE_HINT_REFRESH);
+    return err;
+}

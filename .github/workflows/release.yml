@@ -1,0 +1,379 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g., netatalk-4-1-0, netatalk-4-1-0rc1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GHCR_REGISTRY: ghcr.io
+  REPO: ${{ github.repository }}
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  create-source-release:
+    name: Create Source Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+      - name: Get version
+        id: get_version
+        run: |
+          if [[ $RELEASE_TAG =~ ^netatalk-([0-9]+)-([0-9]+)-([0-9]+)(.*)$ ]]; then
+            MAJOR=${BASH_REMATCH[1]}
+            MINOR=${BASH_REMATCH[2]}
+            PATCH=${BASH_REMATCH[3]}
+            SUFFIX=${BASH_REMATCH[4]}
+            MIN_VERSION="${MAJOR}.${MINOR}"
+            SEM_VERSION="${MAJOR}.${MINOR}.${PATCH}${SUFFIX}"
+          else
+            echo "Error: Tag '$RELEASE_TAG' does not match expected format 'netatalk-x-y-z'"
+            exit 1
+          fi
+          if [[ -n "$SUFFIX" ]]; then
+            IS_PRERELEASE=true
+          else
+            IS_PRERELEASE=false
+          fi
+          echo "minor_version=${MIN_VERSION}" >> $GITHUB_OUTPUT
+          echo "version=${SEM_VERSION}" >> $GITHUB_OUTPUT
+          echo "tarball_name=netatalk-${SEM_VERSION}" >> $GITHUB_OUTPUT
+          echo "is_prerelease=${IS_PRERELEASE}" >> $GITHUB_OUTPUT
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --assume-yes --no-install-recommends \
+            libevent-dev \
+            libgcrypt20-dev \
+            libiniparser-dev \
+            meson \
+            ninja-build
+      - name: Configure build
+        run: meson setup build
+      - name: Create distribution tarball
+        run: meson dist -C build --include-subprojects --no-tests
+      - name: Create webmin module tarball
+        run: |
+          meson setup build -Dwith-webmin=true -Dwith-init-hooks=false -Dwith-init-style=systemd -Dwith-install-hooks=false --sbindir=/usr/sbin --sysconfdir=/usr/etc --reconfigure
+          meson compile -C build
+          sudo meson install -C build --tags webmin
+      - name: Generate checksums
+        run: |
+          cd build/meson-dist
+          sha256sum "${{ steps.get_version.outputs.tarball_name }}.tar.xz" > "${{ steps.get_version.outputs.tarball_name }}.tar.xz.sha256sum"
+          sha512sum "${{ steps.get_version.outputs.tarball_name }}.tar.xz" > "${{ steps.get_version.outputs.tarball_name }}.tar.xz.sha512sum"
+          cd ../contrib/webmin_module
+          sha256sum "${{ steps.get_version.outputs.tarball_name }}.wbm.gz" > "${{ steps.get_version.outputs.tarball_name }}.wbm.gz.sha256sum"
+          sha512sum "${{ steps.get_version.outputs.tarball_name }}.wbm.gz" > "${{ steps.get_version.outputs.tarball_name }}.wbm.gz.sha512sum"
+      - name: Create release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Netatalk ${{ steps.get_version.outputs.version }}
+          draft: true
+          prerelease: ${{ steps.get_version.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            # Netatalk ${{ steps.get_version.outputs.version }} is available!
+
+            The Netatalk team is proud to announce the latest version in the **Netatalk ${{ steps.get_version.outputs.minor_version }}** release series.
+
+            All users of previous Netatalk versions are encouraged to upgrade to ${{ steps.get_version.outputs.version }}.
+
+            ## Installation
+
+            ${{ steps.get_version.outputs.tarball_name }}.tar.xz is the Netatalk source distribution.
+            See [INSTALL](https://netatalk.io/install) for required dependencies, then build with:
+
+            ```shell
+            # Extract the source
+            tar -xf ${{ steps.get_version.outputs.tarball_name }}.tar.xz
+            cd ${{ steps.get_version.outputs.tarball_name }}
+
+            # Configure and build
+            meson setup build
+            meson compile -C build
+
+            # Install
+            sudo meson install -C build
+            ```
+
+            ${{ steps.get_version.outputs.tarball_name }}.wbm.gz is the Webmin module tarball.
+            To install the module:
+
+            ```shell
+            # Adjust the path to match your Webmin installation
+            /usr/share/webmin/install-module.pl ${{ steps.get_version.outputs.tarball_name }}.wbm.gz
+            ```
+          files: |
+            build/meson-dist/${{ steps.get_version.outputs.tarball_name }}.tar.xz
+            build/meson-dist/${{ steps.get_version.outputs.tarball_name }}.tar.xz.sha256sum
+            build/meson-dist/${{ steps.get_version.outputs.tarball_name }}.tar.xz.sha512sum
+            build/contrib/webmin_module/${{ steps.get_version.outputs.tarball_name }}.wbm.gz
+            build/contrib/webmin_module/${{ steps.get_version.outputs.tarball_name }}.wbm.gz.sha256sum
+            build/contrib/webmin_module/${{ steps.get_version.outputs.tarball_name }}.wbm.gz.sha512sum
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  ghcr-publish:
+    name: Publish Netatalk Container Image to GitHub Container Registry
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Get version
+        id: get_version
+        run: |
+          if [[ $RELEASE_TAG =~ ^netatalk-([0-9]+)-([0-9]+)-([0-9]+)(.*)$ ]]; then
+            MAJOR=${BASH_REMATCH[1]}
+            MINOR=${BASH_REMATCH[2]}
+            PATCH=${BASH_REMATCH[3]}
+            SUFFIX=${BASH_REMATCH[4]}
+            MIN_VERSION="${MAJOR}.${MINOR}"
+            SEM_VERSION="${MAJOR}.${MINOR}.${PATCH}${SUFFIX}"
+          else
+            echo "Error: Tag '$RELEASE_TAG' does not match expected format 'netatalk-x-y-z'"
+            exit 1
+          fi
+          if [[ -n "$SUFFIX" ]]; then
+            IS_PRERELEASE=true
+          else
+            IS_PRERELEASE=false
+          fi
+          echo "major_version=${MAJOR}" >> $GITHUB_OUTPUT
+          echo "minor_version=${MIN_VERSION}" >> $GITHUB_OUTPUT
+          echo "version=${SEM_VERSION}" >> $GITHUB_OUTPUT
+          echo "is_prerelease=${IS_PRERELEASE}" >> $GITHUB_OUTPUT
+      - name: Create image name
+        run: |
+          echo "IMAGE_NAME=${REPO,,}" >> ${GITHUB_ENV}
+      - name: Login to container registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.GHCR_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable=${{ steps.get_version.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ github.sha }}
+            type=raw,value=${{ steps.get_version.outputs.major_version }},enable=${{ steps.get_version.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ steps.get_version.outputs.minor_version }},enable=${{ steps.get_version.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ steps.get_version.outputs.version }}
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Build and push container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: distrib/docker/netatalk.Dockerfile
+          platforms: linux/386,linux/amd64,linux/arm/v6,linux/arm64
+          push: true
+          labels: ${{ steps.metadata.outputs.labels }}
+          tags: ${{ steps.metadata.outputs.tags }}
+
+  ghcr-publish-webmin:
+    name: Publish Netatalk Webmin Module Container Image to GitHub Container Registry
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Get version
+        id: get_version
+        run: |
+          if [[ $RELEASE_TAG =~ ^netatalk-([0-9]+)-([0-9]+)-([0-9]+)(.*)$ ]]; then
+            MAJOR=${BASH_REMATCH[1]}
+            MINOR=${BASH_REMATCH[2]}
+            PATCH=${BASH_REMATCH[3]}
+            SUFFIX=${BASH_REMATCH[4]}
+            MIN_VERSION="${MAJOR}.${MINOR}"
+            SEM_VERSION="${MAJOR}.${MINOR}.${PATCH}${SUFFIX}"
+          else
+            echo "Error: Tag '$RELEASE_TAG' does not match expected format 'netatalk-x-y-z'"
+            exit 1
+          fi
+          if [[ -n "$SUFFIX" ]]; then
+            IS_PRERELEASE=true
+          else
+            IS_PRERELEASE=false
+          fi
+          echo "major_version=${MAJOR}" >> $GITHUB_OUTPUT
+          echo "minor_version=${MIN_VERSION}" >> $GITHUB_OUTPUT
+          echo "version=${SEM_VERSION}" >> $GITHUB_OUTPUT
+          echo "is_prerelease=${IS_PRERELEASE}" >> $GITHUB_OUTPUT
+      - name: Create image name
+        run: |
+          echo "IMAGE_NAME=${REPO,,}-webmin" >> ${GITHUB_ENV}
+      - name: Login to container registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.GHCR_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Extract metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.GHCR_REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable=${{ steps.get_version.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ github.sha }}
+            type=raw,value=${{ steps.get_version.outputs.major_version }},enable=${{ steps.get_version.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ steps.get_version.outputs.minor_version }},enable=${{ steps.get_version.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ steps.get_version.outputs.version }}
+      - name: Build and push container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: distrib/docker/webmin_module.Dockerfile
+          push: true
+          labels: ${{ steps.metadata.outputs.labels }}
+          tags: ${{ steps.metadata.outputs.tags }}
+
+  docker-hub:
+    name: Publish Netatalk Container Image to Docker Hub
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Get version
+        id: get_version
+        run: |
+          if [[ $RELEASE_TAG =~ ^netatalk-([0-9]+)-([0-9]+)-([0-9]+)(.*)$ ]]; then
+            MAJOR=${BASH_REMATCH[1]}
+            MINOR=${BASH_REMATCH[2]}
+            PATCH=${BASH_REMATCH[3]}
+            SUFFIX=${BASH_REMATCH[4]}
+            MIN_VERSION="${MAJOR}.${MINOR}"
+            SEM_VERSION="${MAJOR}.${MINOR}.${PATCH}${SUFFIX}"
+          else
+            echo "Error: Tag '$RELEASE_TAG' does not match expected format 'netatalk-x-y-z'"
+            exit 1
+          fi
+          if [[ -n "$SUFFIX" ]]; then
+            IS_PRERELEASE=true
+          else
+            IS_PRERELEASE=false
+          fi
+          echo "major_version=${MAJOR}" >> $GITHUB_OUTPUT
+          echo "minor_version=${MIN_VERSION}" >> $GITHUB_OUTPUT
+          echo "version=${SEM_VERSION}" >> $GITHUB_OUTPUT
+          echo "is_prerelease=${IS_PRERELEASE}" >> $GITHUB_OUTPUT
+      - name: Generate tags
+        id: tags
+        run: |
+          IMAGE=netatalk/netatalk
+          VERSION=${{ steps.get_version.outputs.version }}
+          TAGS="${IMAGE}:${VERSION}"
+          if [[ "${{ steps.get_version.outputs.is_prerelease }}" == "false" ]]; then
+            for TAG in latest ${{ steps.get_version.outputs.major_version }} ${{ steps.get_version.outputs.minor_version }}; do
+              printf -v TAGS '%s\n%s:%s' "$TAGS" "$IMAGE" "$TAG"
+            done
+          fi
+          echo "tags<<EOF" >> $GITHUB_OUTPUT
+          echo "$TAGS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+      - name: Login to Docker Hub
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          file: distrib/docker/netatalk.Dockerfile
+          platforms: linux/386,linux/amd64,linux/arm/v6,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+
+  docker-hub-webmin:
+    name: Publish Netatalk Webmin Module Container Image to Docker Hub
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Get version
+        id: get_version
+        run: |
+          if [[ $RELEASE_TAG =~ ^netatalk-([0-9]+)-([0-9]+)-([0-9]+)(.*)$ ]]; then
+            MAJOR=${BASH_REMATCH[1]}
+            MINOR=${BASH_REMATCH[2]}
+            PATCH=${BASH_REMATCH[3]}
+            SUFFIX=${BASH_REMATCH[4]}
+            MIN_VERSION="${MAJOR}.${MINOR}"
+            SEM_VERSION="${MAJOR}.${MINOR}.${PATCH}${SUFFIX}"
+          else
+            echo "Error: Tag '$RELEASE_TAG' does not match expected format 'netatalk-x-y-z'"
+            exit 1
+          fi
+          if [[ -n "$SUFFIX" ]]; then
+            IS_PRERELEASE=true
+          else
+            IS_PRERELEASE=false
+          fi
+          echo "major_version=${MAJOR}" >> $GITHUB_OUTPUT
+          echo "minor_version=${MIN_VERSION}" >> $GITHUB_OUTPUT
+          echo "version=${SEM_VERSION}" >> $GITHUB_OUTPUT
+          echo "is_prerelease=${IS_PRERELEASE}" >> $GITHUB_OUTPUT
+      - name: Generate tags
+        id: tags
+        run: |
+          IMAGE=netatalk/webmin
+          VERSION=${{ steps.get_version.outputs.version }}
+          TAGS="${IMAGE}:${VERSION}"
+          if [[ "${{ steps.get_version.outputs.is_prerelease }}" == "false" ]]; then
+            for TAG in latest ${{ steps.get_version.outputs.major_version }} ${{ steps.get_version.outputs.minor_version }}; do
+              printf -v TAGS '%s\n%s:%s' "$TAGS" "$IMAGE" "$TAG"
+            done
+          fi
+          echo "tags<<EOF" >> $GITHUB_OUTPUT
+          echo "$TAGS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+      - name: Login to Docker Hub
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          file: distrib/docker/webmin_module.Dockerfile
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}

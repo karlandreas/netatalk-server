@@ -1,0 +1,85 @@
+afp_conf = configure_file(
+    input: 'afp.conf.in',
+    output: 'afp.conf',
+    configuration: cdata,
+)
+
+if fs.exists(pkgconfdir / 'afp.conf') and not overwrite_config
+    message('will not replace existing', pkgconfdir / 'afp.conf')
+else
+    install_data(afp_conf, install_dir: pkgconfdir, install_tag: 'config')
+endif
+
+if have_spotlight and use_spotlight_localsearch
+    subdir('dconf')
+
+    dbus_session_conf = configure_file(
+        input: 'dbus-session.conf.in',
+        output: 'dbus-session.conf',
+        configuration: cdata,
+    )
+
+    if (fs.exists(pkgconfdir / 'dbus-session.conf') and not overwrite_config)
+        message('will not replace existing', pkgconfdir / 'dbus-session.conf')
+    else
+        install_data(dbus_session_conf, install_dir: pkgconfdir, install_tag: 'config')
+    endif
+endif
+
+static_conf_files = ['extmap.conf']
+
+if enable_appletalk
+    static_conf_files += ['atalkd.conf', 'macipgw.conf', 'papd.conf']
+endif
+
+cups_libdir = ''
+
+if get_option('with-cups-libdir-path') != ''
+    cups_libdir = get_option('with-cups-libdir-path')
+elif host_os == 'netbsd'
+    cups_libdir = '/usr/pkg/libexec'
+else
+    cups_libdir = '/usr/lib'
+endif
+
+if enable_appletalk and have_cups and install_cups_pap_backend
+    configure_file(
+        input: 'pap.in',
+        output: 'pap',
+        configuration: cdata,
+        install: true,
+        install_dir: cups_libdir / 'cups/backend',
+        install_tag: 'runtime',
+    )
+endif
+
+foreach file : static_conf_files
+    if fs.exists(pkgconfdir / file) and not overwrite_config
+        message('will not replace existing', pkgconfdir / file)
+    else
+        install_data(file, install_dir: pkgconfdir, install_tag: 'config')
+    endif
+endforeach
+
+if fs.exists('/etc/ld.so.conf.d') and enable_ldsoconf
+    configure_file(
+        input: 'libatalk.conf.in',
+        output: 'libatalk.conf',
+        configuration: cdata,
+        install: true,
+        install_dir: '/etc/ld.so.conf.d',
+        install_tag: 'config',
+    )
+endif
+
+if create_statedirs
+    install_data(
+        'README',
+        install_dir: localstatedir / 'netatalk/CNID',
+        install_tag: 'doc',
+    )
+endif
+
+if have_pam
+    subdir('pam')
+endif

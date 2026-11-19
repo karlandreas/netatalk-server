@@ -1,0 +1,173 @@
+# Japanese translations for Netatalk documentation
+# Netatalk ドキュメントの日本語訳
+# Copyright (C) 2015-2017 Eiichirou UDA
+# Copyright (C) 2015-2017 HAT <hat@fa2.so-net.ne.jp>
+# Copyright (C) 2024-2026 Daniel Markstedt <daniel@mindani.net>
+# This file is distributed under the same license as the Netatalk package.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: Netatalk 4.5.0\n"
+"POT-Creation-Date: 2026-09-19 18:06+0200\n"
+"PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
+"Last-Translator: Daniel Markstedt <daniel@mindani.net>\n"
+"Language-Team: none\n"
+"Language: ja\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Installation](Installation.html)"
+msgstr "[インストール](Installation.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Configuration](Configuration.html)"
+msgstr "[セットアップ](Configuration.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[CNID Backends](CNID.html)"
+msgstr "[CNID バックエンド](CNID.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Character Sets](Charsets.html)"
+msgstr "[文字セット](Charsets.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Authentication](Authentication.html)"
+msgstr "[認証](Authentication.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[ACL Support](ACL.html)"
+msgstr "[ACL](ACL.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Directory Caching](Dircache.html)"
+msgstr "[ディレクトリキャッシュ](Dircache.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Filesystem Change Events](FCE.html)"
+msgstr "[ファイルシステム変更イベント](FCE.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Search](Search.html)"
+msgstr "[検索](Search.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[AppleTalk](AppleTalk.html)"
+msgstr "[AppleTalk](AppleTalk.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Upgrading](Upgrading.html)"
+msgstr "[アップグレード](Upgrading.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[License](License.html)"
+msgstr "[ライセンス](License.html)"
+
+#. type: Bullet: '* '
+#: manual/_Sidebar.md:19 manual/index.md:35
+msgid "[Legal Notices](Legal.html)"
+msgstr "[法的条項](Legal.html)"
+
+#. type: Title ##
+#: manual/_Sidebar.md:21 manual/index.md:36
+#, no-wrap
+msgid "User Commands"
+msgstr "ユーザーコマンド"
+
+#. type: Plain text
+#: manual/_Sidebar.md:23 manual/index.md:39
+msgid "@USER_COMMANDS@"
+msgstr ""
+
+#. type: Title ##
+#: manual/_Sidebar.md:25 manual/index.md:40
+#, no-wrap
+msgid "Configuration Files"
+msgstr "設定ファイル"
+
+#. type: Plain text
+#: manual/_Sidebar.md:27 manual/index.md:43
+msgid "@CONFIGURATION_FILES@"
+msgstr ""
+
+#. type: Title ##
+#: manual/_Sidebar.md:29 manual/index.md:44
+#, no-wrap
+msgid "Administrator Commands"
+msgstr "管理者コマンド"
+
+#. type: Plain text
+#: manual/_Sidebar.md:30 manual/index.md:46
+msgid "@ADMIN_COMMANDS@"
+msgstr ""
+
+#. type: Title #
+#: manual/index.md:1
+#, no-wrap
+msgid "Introduction to Netatalk"
+msgstr "序説"
+
+#. type: Plain text
+#: manual/index.md:6
+msgid ""
+"This manual explains how to install, configure, and operate Netatalk. It is "
+"intended for system administrators setting up AFP file services, whether for "
+"current macOS systems or older Macintosh and Apple II clients."
+msgstr ""
+"本マニュアルでは、Netatalk のインストール、設定、および運用について説明する。"
+"現行の macOS システムや旧式の Macintosh、Apple II クライアント向けに AFP ファ"
+"イルサービスを構築するシステム管理者を対象としている。"
+
+#. type: Plain text
+#: manual/index.md:14
+msgid ""
+"Start with [Installation](Installation.html) to obtain Netatalk and prepare "
+"the host, then continue to [Configuration](Configuration.html) for the "
+"initial server and volume setup. The following chapters describe individual "
+"features and supporting components, such as CNID backends, character sets, "
+"authentication, access control, search, and legacy AppleTalk services. Read "
+"[Upgrading](Upgrading.html) before moving an existing server to a new major "
+"Netatalk release."
+msgstr ""
+"まず、Netatalk の入手とホストの準備については [インストール]"
+"(Installation.html)を参照する。続いて、サーバーとボリュームの初期設定について"
+"は [セットアップ](Configuration.html)を参照する。以降の章では、CNID バックエ"
+"ンド、文字セット、認証、アクセス制御、検索、旧来の AppleTalk サービスなどの個"
+"別機能と補助コンポーネントを説明する。既存のサーバーを Netatalk の新しいメ"
+"ジャーリリースへ移行する前に、[アップグレード](Upgrading.html)を読むこと。"
+
+#. type: Plain text
+#: manual/index.md:18
+msgid ""
+"The command, configuration-file, and administrator-command references link "
+"to the corresponding manual pages, where complete option descriptions and "
+"command syntax are maintained."
+msgstr ""
+"コマンド、設定ファイル、および管理者コマンドのリファレンスは、対応するマニュ"
+"アルページへリンクしている。そこには、すべてのオプションの説明とコマンド構文"
+"が記載されている。"
+
+#. type: Title ##
+#: manual/index.md:19
+#, no-wrap
+msgid "Manual Chapters"
+msgstr "マニュアルの章"
+
+#. type: Bullet: '* '
+#: manual/index.md:35
+msgid "Introduction"
+msgstr "序説"

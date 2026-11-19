@@ -1,0 +1,746 @@
+/*
+ * Copyright (c) 1990,1993 Regents of The University of Michigan.
+ * Copyright (c) 2025-2026 Andy Lemin (andylemin)
+ * All Rights Reserved.  See COPYRIGHT.
+ */
+
+#ifdef HAVE_CONFIG_H
+#include "config.h"
+#endif /* HAVE_CONFIG_H */
+
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/param.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+
+#include <atalk/adouble.h>
+#include <atalk/afp.h>
+#include <atalk/atp.h>
+#include <atalk/asp.h>
+#include <atalk/compat.h>
+#include <atalk/dsi.h>
+#include <atalk/errchk.h>
+#include <atalk/globals.h>
+#include <atalk/logger.h>
+#include <atalk/nbp.h>
+#include <atalk/netatalk_conf.h>
+#include <atalk/server_child.h>
+#include <atalk/server_ipc.h>
+#include <atalk/util.h>
+
+#include "afp_config.h"
+#include "afpstats.h"
+#include "fork.h"
+#include "status.h"
+#include "uam_auth.h"
+
+#define ASEV_THRESHHOLD 10
+
+unsigned char nologin = 0;
+
+static AFPObj dsi_obj;
+static AFPObj asp_obj;
+static server_child_t *server_children;
+static sig_atomic_t reloadconfig = 0;
+static sig_atomic_t gotsigchld = 0;
+static struct asev *asev;
+static int afpstats_listen_fd = -1;
+
+static afp_child_t *dsi_start(AFPObj *obj, DSI *dsi,
+                              server_child_t *server_children);
+static afp_child_t *asp_start(AFPObj *obj, server_child_t *server_children);
+static void asp_cleanup(const AFPObj *obj);
+
+static void afp_exit(int ret)
+{
+    exit(ret);
+}
+
+
+/* ------------------
+   initialize fd set we are waiting for.
+*/
+static bool init_listening_sockets(const AFPObj *dsiconfig,
+                                   const AFPObj *aspconfig)
+{
+    DSI *dsi;
+    int numlisteners;
+
+    for (numlisteners = 0, dsi = dsiconfig->dsi; dsi; dsi = dsi->next) {
+        numlisteners++;
+    }
+
+    asev = asev_init(dsiconfig->options.connections + numlisteners +
+                     ASEV_THRESHHOLD);
+
+    if (asev == NULL) {
+        return false;
+    }
+
+    for (dsi = dsiconfig->dsi; dsi; dsi = dsi->next) {
+        if (!(asev_add_fd(asev, dsi->serversock, LISTEN_FD, dsi, AFPPROTO_DSI))) {
+            return false;
+        }
+    }
+
+#ifndef NO_DDP
+
+    if (!(asev_add_fd(asev, aspconfig->fd, LISTEN_FD, 0, AFPPROTO_ASP))) {
+        return false;
+    }
+
+#endif /* no afp/asp */
+    return true;
+}
+
+static bool reset_listening_sockets(const AFPObj *dsiconfig,
+                                    const AFPObj *aspconfig)
+{
+    const DSI *dsi;
+
+    for (dsi = dsiconfig->dsi; dsi; dsi = dsi->next) {
+        if (!(asev_del_fd(asev, dsi->serversock))) {
+            return false;
+        }
+    }
+
+#ifndef NO_DDP
+
+    /* only attempt to reset asp socket if we have one */
+    if (aspconfig->fd) {
+        if (!(asev_del_fd(asev, aspconfig->fd))) {
+            return false;
+        }
+    }
+
+#endif /* no afp/asp */
+    return true;
+}
+
+/* ------------------ */
+static void afp_goaway(int sig)
+{
+#ifndef NO_DDP
+    asp_kill(sig);
+#endif /* ! NO_DDP */
+
+    switch (sig) {
+    case SIGTERM:
+    case SIGQUIT:
+        LOG(log_note, logtype_afpd, "AFP Server shutting down");
+
+        if (server_children) {
+            server_child_kill(server_children, SIGTERM);
+        }
+
+#ifndef NO_DDP
+
+        if (asp_obj.handle) {
+            asp_cleanup(&asp_obj);
+        }
+
+#endif /* ! NO_DDP */
+
+        if (afpstats_listen_fd >= 0) {
+            unlink(_PATH_STATEDIR "afpstats.sock");
+        }
+
+        _exit(0);
+
+    case SIGUSR1 :
+        nologin++;
+        auth_unload();
+        LOG(log_info, logtype_afpd, "disallowing logins");
+
+        if (server_children) {
+            server_child_kill(server_children, sig);
+        }
+
+        break;
+
+    case SIGHUP :
+        /* w/ a configuration file, we can force a re-read if we want */
+        reloadconfig = 1;
+        break;
+
+    case SIGCHLD:
+        /* w/ a configuration file, we can force a re-read if we want */
+        gotsigchld = 1;
+        break;
+
+    default :
+        LOG(log_error, logtype_afpd, "afp_goaway: bad signal");
+    }
+
+    return;
+}
+
+static void child_handler(void)
+{
+    int fd;
+    int status;
+    pid_t pid;
+#ifndef WAIT_ANY
+#define WAIT_ANY (-1)
+#endif /* ! WAIT_ANY */
+
+    while ((pid = waitpid(WAIT_ANY, &status, WNOHANG)) > 0) {
+        if (WIFEXITED(status)) {
+            if (WEXITSTATUS(status)) {
+                LOG(log_info, logtype_afpd, "child[%d]: exited %d", pid, WEXITSTATUS(status));
+            } else {
+                LOG(log_info, logtype_afpd, "child[%d]: done", pid);
+            }
+        } else {
+            if (WIFSIGNALED(status)) {
+                LOG(log_info, logtype_afpd, "child[%d]: killed by signal %d", pid,
+                    WTERMSIG(status));
+            } else {
+                LOG(log_info, logtype_afpd, "child[%d]: died", pid);
+            }
+        }
+
+        fd = server_child_remove(server_children, pid);
+
+        if (fd == -1) {
+            continue;
+        }
+
+        if (!(asev_del_fd(asev, fd))) {
+            LOG(log_error, logtype_afpd, "child[%d]: asev_del_fd: %d", pid, fd);
+        }
+    }
+}
+
+/*!
+ * @brief Raise RLIMIT_NOFILE toward a target, probing down on rejection
+ *
+ * Requests @p target and, if the kernel refuses it with EINVAL/EPERM,
+ * binary-searches for the largest acceptable value. The realised soft limit is
+ * delivered via @p out (not the return value) so RLIM_INFINITY is never
+ * confused with the -1 error sentinel. The caller guarantees the current soft
+ * limit is finite and below @p target.
+ *
+ * @param[in] who      caller label for log messages
+ * @param[in] target   desired soft (and, if lower, hard) limit
+ * @param[out] out      realised soft limit after the attempt
+ * @return 0 on success, -1 only if the current limit cannot be read
+ */
+static int raise_nofile_to(const char *who, rlim_t target, rlim_t *out)
+{
+    struct rlimit rlim;
+
+    if (getrlimit(RLIMIT_NOFILE, &rlim) != 0) {
+        LOG(log_warning, logtype_afpd, "%s: getrlimit(RLIMIT_NOFILE): %s",
+            who, strerror(errno));
+        return -1;
+    }
+
+    rlim_t lo = rlim.rlim_cur;             /* known-good floor (finite, < target) */
+    struct rlimit t = rlim;
+    t.rlim_cur = target;
+
+    if (t.rlim_max != RLIM_INFINITY && t.rlim_max < target) {
+        t.rlim_max = target;
+    }
+
+    if (setrlimit(RLIMIT_NOFILE, &t) != 0) {
+        if (errno == EINVAL || errno == EPERM) {
+            /* Kernel refused the target: search the largest acceptable value. */
+            rlim_t hi = target;
+
+            while (lo + 1 < hi) {
+                rlim_t mid = lo + (hi - lo) / 2;
+                t = rlim;
+                t.rlim_cur = mid;
+
+                if (t.rlim_max != RLIM_INFINITY && t.rlim_max < mid) {
+                    t.rlim_max = mid;
+                }
+
+                if (setrlimit(RLIMIT_NOFILE, &t) == 0) {
+                    lo = mid;              /* accepted: raise the floor */
+                } else if (errno == EINVAL || errno == EPERM) {
+                    hi = mid;              /* rejected: lower the ceiling */
+                } else {
+                    LOG(log_warning, logtype_afpd,
+                        "%s: setrlimit(RLIMIT_NOFILE, %ju): %s",
+                        who, (uintmax_t)mid, strerror(errno));
+                    break;
+                }
+            }
+        } else {
+            LOG(log_warning, logtype_afpd, "%s: setrlimit(RLIMIT_NOFILE, %ju): %s",
+                who, (uintmax_t)target, strerror(errno));
+        }
+    }
+
+    /* Re-read the realised value rather than trusting the search. */
+    if (getrlimit(RLIMIT_NOFILE, &rlim) == 0) {
+        *out = rlim.rlim_cur;
+    } else {
+        *out = lo;
+    }
+
+    return 0;
+}
+
+static int setlimits(void)
+{
+    struct rlimit rlim;
+    rlim_t got;
+
+    if (getrlimit(RLIMIT_NOFILE, &rlim) != 0) {
+        LOG(log_warning, logtype_afpd, "setlimits: getrlimit(RLIMIT_NOFILE): %s",
+            strerror(errno));
+        return -1;
+    }
+
+    /* Already unlimited or at/above target: nothing to raise. */
+    if (rlim.rlim_cur == RLIM_INFINITY || rlim.rlim_cur >= (rlim_t)RLIM_MAX) {
+        got = rlim.rlim_cur;
+    } else if (raise_nofile_to("setlimits", (rlim_t)RLIM_MAX, &got) != 0) {
+        return -1;
+    }
+
+    LOG(log_info, logtype_afpd,
+        "setlimits: RLIMIT_NOFILE realised soft limit %ju (target %d)",
+        (uintmax_t)got, RLIM_MAX);
+
+    /* Below target -> of_alloc() sizes the refnum table to got/2. */
+    if (got != RLIM_INFINITY && got < (rlim_t)RLIM_MAX) {
+        LOG(log_warning, logtype_afpd,
+            "setlimits: RLIMIT_NOFILE %ju is below the desired %d; open-fork "
+            "capacity is reduced (table sized to ~%ju forks). Raise the "
+            "process NOFILE limit (e.g. kern.maxfilesperproc / limits.conf).",
+            (uintmax_t)got, RLIM_MAX, (uintmax_t)(got / 2));
+    }
+
+    return 0;
+}
+
+int main(int ac, char **av)
+{
+    struct sigaction	sv;
+    sigset_t            sigs;
+    int                 ret;
+    /* Parse argv args and initialize default options */
+    afp_options_parse_cmdline(&dsi_obj, ac, av);
+
+    if (!(dsi_obj.cmdlineflags & OPTION_DEBUG) && (daemonize() != 0)) {
+        exit(EXITERR_SYS);
+    }
+
+    /* Log SIGBUS/SIGSEGV SBT */
+    fault_setup(NULL);
+
+    if (afp_config_parse(&dsi_obj, "afpd") != 0) {
+        afp_exit(EXITERR_CONF);
+    }
+
+    /* Save the user's current umask */
+    dsi_obj.options.save_mask = umask(dsi_obj.options.umask);
+
+    /* install child handler for asp and dsi. we do this before afp_goaway
+     * as afp_goaway references stuff from here.
+     * XXX: this should really be setup after the initial connections. */
+    if (!(server_children = server_child_alloc(dsi_obj.options.connections))) {
+        LOG(log_error, logtype_afpd, "main: server_child alloc: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+#ifndef NO_DDP
+
+    /* initialize appletalk protocol support if enabled */
+    if (dsi_obj.options.flags & OPTION_DDP) {
+        afp_options_parse_cmdline(&asp_obj, ac, av);
+
+        if (afp_config_parse(&asp_obj, "afpd") != 0) {
+            afp_exit(EXITERR_CONF);
+        }
+    }
+
+#endif /* no afp/asp */
+    sigemptyset(&sigs);
+    pthread_sigmask(SIG_SETMASK, &sigs, NULL);
+    memset(&sv, 0, sizeof(sv));
+    /* linux at least up to 2.4.22 send a SIGXFZ for vfat fs,
+       even if the file is open with O_LARGEFILE ! */
+#ifdef SIGXFSZ
+    sv.sa_handler = SIG_IGN;
+    sigemptyset(&sv.sa_mask);
+
+    if (sigaction(SIGXFSZ, &sv, NULL) < 0) {
+        LOG(log_error, logtype_afpd, "main: sigaction: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+#endif
+    sv.sa_handler = SIG_IGN;
+    sigemptyset(&sv.sa_mask);
+
+    if (sigaction(SIGPIPE, &sv, NULL) < 0) {
+        LOG(log_error, logtype_afpd, "main: sigaction: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+    sv.sa_handler = afp_goaway; /* handler for all sigs */
+    sigemptyset(&sv.sa_mask);
+    sigaddset(&sv.sa_mask, SIGALRM);
+    sigaddset(&sv.sa_mask, SIGHUP);
+    sigaddset(&sv.sa_mask, SIGTERM);
+    sigaddset(&sv.sa_mask, SIGUSR1);
+    sigaddset(&sv.sa_mask, SIGQUIT);
+    sv.sa_flags = SA_RESTART;
+
+    if (sigaction(SIGCHLD, &sv, NULL) < 0) {
+        LOG(log_error, logtype_afpd, "main: sigaction: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+    sigemptyset(&sv.sa_mask);
+    sigaddset(&sv.sa_mask, SIGALRM);
+    sigaddset(&sv.sa_mask, SIGTERM);
+    sigaddset(&sv.sa_mask, SIGHUP);
+    sigaddset(&sv.sa_mask, SIGCHLD);
+    sigaddset(&sv.sa_mask, SIGQUIT);
+    sv.sa_flags = SA_RESTART;
+
+    if (sigaction(SIGUSR1, &sv, NULL) < 0) {
+        LOG(log_error, logtype_afpd, "main: sigaction: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+    sigemptyset(&sv.sa_mask);
+    sigaddset(&sv.sa_mask, SIGALRM);
+    sigaddset(&sv.sa_mask, SIGTERM);
+    sigaddset(&sv.sa_mask, SIGUSR1);
+    sigaddset(&sv.sa_mask, SIGCHLD);
+    sigaddset(&sv.sa_mask, SIGQUIT);
+    sv.sa_flags = SA_RESTART;
+
+    if (sigaction(SIGHUP, &sv, NULL) < 0) {
+        LOG(log_error, logtype_afpd, "main: sigaction: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+    sigemptyset(&sv.sa_mask);
+    sigaddset(&sv.sa_mask, SIGALRM);
+    sigaddset(&sv.sa_mask, SIGHUP);
+    sigaddset(&sv.sa_mask, SIGUSR1);
+    sigaddset(&sv.sa_mask, SIGCHLD);
+    sigaddset(&sv.sa_mask, SIGQUIT);
+    sv.sa_flags = SA_RESTART;
+
+    if (sigaction(SIGTERM, &sv, NULL) < 0) {
+        LOG(log_error, logtype_afpd, "main: sigaction: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+    sigemptyset(&sv.sa_mask);
+    sigaddset(&sv.sa_mask, SIGALRM);
+    sigaddset(&sv.sa_mask, SIGHUP);
+    sigaddset(&sv.sa_mask, SIGUSR1);
+    sigaddset(&sv.sa_mask, SIGCHLD);
+    sigaddset(&sv.sa_mask, SIGTERM);
+    sv.sa_flags = SA_RESTART;
+
+    if (sigaction(SIGQUIT, &sv, NULL) < 0) {
+        LOG(log_error, logtype_afpd, "main: sigaction: %s", strerror(errno));
+        afp_exit(EXITERR_SYS);
+    }
+
+    /* afp.conf:  not in config file: lockfile, configfile
+     *            preference: command-line provides defaults.
+     *                        config file over-writes defaults.
+     *
+     * we also need to make sure that killing afpd during startup
+     * won't leave any lingering registered names around.
+     */
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGALRM);
+    sigaddset(&sigs, SIGHUP);
+    sigaddset(&sigs, SIGUSR1);
+    sigaddset(&sigs, SIGCHLD);
+    pthread_sigmask(SIG_BLOCK, &sigs, NULL);
+
+    if (configinit(&dsi_obj, &asp_obj) != 0) {
+        LOG(log_error, logtype_afpd, "main: no servers configured");
+        afp_exit(EXITERR_CONF);
+    }
+
+    pthread_sigmask(SIG_UNBLOCK, &sigs, NULL);
+    /* Initialize */
+    cnid_init();
+
+    /* watch atp, dsi sockets and ipc parent/child file descriptor. */
+    if (!(init_listening_sockets(&dsi_obj, &asp_obj))) {
+        LOG(log_error, logtype_afpd, "main: couldn't initialize socket handler");
+        afp_exit(EXITERR_CONF);
+    }
+
+    if (dsi_obj.options.flags & OPTION_AFPSTATS) {
+        afpstats_listen_fd = afpstats_init(server_children,
+                                           _PATH_STATEDIR "afpstats.sock",
+                                           dsi_obj.options.afpstats_group,
+                                           dsi_obj.options.afpstats_gid);
+
+        if (afpstats_listen_fd >= 0
+                && !asev_add_fd(asev, afpstats_listen_fd, STATS_FD, NULL, 0)) {
+            LOG(log_error, logtype_afpd,
+                "main: failed to register afpstats listen fd with asev");
+            close(afpstats_listen_fd);
+            unlink(_PATH_STATEDIR "afpstats.sock");
+            afpstats_listen_fd = -1;
+        }
+    }
+
+    /* set limits */
+    (void)setlimits();
+    afp_child_t *child;
+    int saveerrno;
+
+    /* wait for an appleshare connection. parent remains in the loop
+     * while the children get handled by afp_over_{asp,dsi}.  this is
+     * currently vulnerable to a denial-of-service attack if a
+     * connection is made without an actual login attempt being made
+     * afterwards. establishing timeouts for logins is a possible
+     * solution. */
+    while (1) {
+        /* Use 50ms timeout when hints are buffered, else block indefinitely */
+        int poll_timeout = (hint_buf_count() > 0) ? HINT_FLUSH_INTERVAL_MS : -1;
+        pthread_sigmask(SIG_UNBLOCK, &sigs, NULL);
+        ret = poll(asev->fdset, asev->used, poll_timeout);
+        pthread_sigmask(SIG_BLOCK, &sigs, NULL);
+        saveerrno = errno;
+
+        /* 1. Process SIGCHLD first — remove dead children from table
+         *    before hint flush or fd events access it. */
+        if (gotsigchld) {
+            gotsigchld = 0;
+            child_handler();
+        }
+
+        /* 2. Error handling — use saveerrno because child_handler()
+         *    clobbers errno via waitpid/close/asev_del_fd.
+         *    EINTR is the most frequent non-event (every signal during poll),
+         *    so short-circuit back to poll immediately. */
+        if (ret < 0) {
+            if (saveerrno == EINTR) {
+                continue;
+            }
+
+            LOG(log_error, logtype_afpd, "main: can't wait for input: %s",
+                strerror(saveerrno));
+            break;
+        }
+
+        /* 3. Config reload */
+        if (reloadconfig) {
+            nologin++;
+
+            if (!(reset_listening_sockets(&dsi_obj, &asp_obj))) {
+                LOG(log_error, logtype_afpd, "main: reset socket handlers");
+                afp_exit(EXITERR_CONF);
+            }
+
+            LOG(log_info, logtype_afpd, "re-reading configuration file");
+            configfree(&dsi_obj, NULL);
+            afp_config_free(&dsi_obj);
+#ifndef NO_DDP
+            afp_config_free(&asp_obj);
+
+            if (asp_obj.handle) {
+                asp_cleanup(&asp_obj);
+                configfree(&asp_obj, NULL);
+            }
+
+#endif /* no afp/asp */
+
+            if (afp_config_parse(&dsi_obj, "afpd") != 0) {
+                afp_exit(EXITERR_CONF);
+            }
+
+#ifndef NO_DDP
+
+            /* initialize appletalk protocol support if enabled */
+            if (dsi_obj.options.flags & OPTION_DDP) {
+                afp_options_parse_cmdline(&asp_obj, ac, av);
+
+                if (afp_config_parse(&asp_obj, "afpd") != 0) {
+                    afp_exit(EXITERR_CONF);
+                }
+            }
+
+#endif /* no afp/asp */
+
+            if (configinit(&dsi_obj, &asp_obj) != 0) {
+                LOG(log_error, logtype_afpd, "config re-read: no servers configured");
+                afp_exit(EXITERR_CONF);
+            }
+
+            if (!(init_listening_sockets(&dsi_obj, &asp_obj))) {
+                LOG(log_error, logtype_afpd, "main: couldn't initialize socket handler");
+                afp_exit(EXITERR_CONF);
+            }
+
+            nologin = 0;
+            reloadconfig = 0;
+            errno = saveerrno;
+
+            if (server_children) {
+                server_child_kill(server_children, SIGHUP);
+            }
+
+            continue;
+        }
+
+        /* 4. Process fd events — IPC messages fill hint_buf via
+         *    ipc_server_read → ipc_relay_cache_hint */
+        if (ret > 0) {
+            for (int i = 0; i < asev->used; i++) {
+                if (asev->fdset[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
+                    switch (asev->data[i].fdtype) {
+                    case LISTEN_FD:
+                        switch (asev->data[i].protocol) {
+                        case AFPPROTO_DSI:
+                            if ((child = dsi_start(&dsi_obj, (DSI *)(asev->data[i].private),
+                                                   server_children))) {
+                                if (!(asev_add_fd(asev, child->afpch_ipc_fd, IPC_FD, child, 0))) {
+                                    LOG(log_error, logtype_afpd, "out of asev slots");
+                                    /*
+                                     * Close IPC fd here and mark it as unused
+                                     */
+                                    close(child->afpch_ipc_fd);
+                                    child->afpch_ipc_fd = -1;
+                                    /*
+                                     * Being unfriendly here, but we really
+                                     * want to get rid of it. The 'child'
+                                     * handle gets cleaned up in the SIGCLD
+                                     * handler.
+                                     */
+                                    kill(child->afpch_pid, SIGKILL);
+                                }
+                            }
+
+                            break;
+#ifndef NO_DDP
+
+                        case AFPPROTO_ASP:
+                            if ((child = asp_start(&asp_obj, server_children))
+                                    && !(asev_add_fd(asev, child->afpch_ipc_fd, IPC_FD, child, 0))) {
+                                LOG(log_error, logtype_afpd, "out of asev slots");
+                                close(child->afpch_ipc_fd);
+                                child->afpch_ipc_fd = -1;
+                                kill(child->afpch_pid, SIGKILL);
+                            }
+
+                            break;
+#endif /* no afp/asp */
+
+                        default:
+                            LOG(log_debug, logtype_afpd, "main: unknown protocol type");
+                            break;
+                        }
+
+                        break;
+
+                    case IPC_FD:
+                        child = (afp_child_t *)(asev->data[i].private);
+                        LOG(log_debug, logtype_afpd, "main: IPC request from child[%u]",
+                            child->afpch_pid);
+
+                        if (ipc_server_read(server_children, child->afpch_ipc_fd) != 0) {
+                            if (!(asev_del_fd(asev, child->afpch_ipc_fd))) {
+                                LOG(log_error, logtype_afpd, "child[%u]: no IPC fd");
+                            }
+
+                            close(child->afpch_ipc_fd);
+                            child->afpch_ipc_fd = -1;
+                        }
+
+                        break;
+
+                    case STATS_FD:
+                        afpstats_handle_accept(asev->fdset[i].fd);
+                        break;
+
+                    default:
+                        LOG(log_debug, logtype_afpd, "main: IPC request for unknown type");
+                        break;
+                    } /* switch */
+                }  /* if */
+            } /* for (i)*/
+        } /* if (ret > 0) */
+
+        /* 5. Flush buffered hints — single flush point, two triggers:
+         *    - ret == 0: 50ms timeout expired, flush batched hints
+         *    - count >= HINT_BUF_SIZE: buffer full from IPC burst
+         *    When ret > 0 and count < HINT_BUF_SIZE, hints continue to
+         *    accumulate until the next 50ms timeout (batching preserved). */
+        if (hint_buf_count() > 0
+                && (ret == 0 || hint_buf_count() >= HINT_BUF_SIZE)) {
+            hint_flush_pending(server_children);
+        }
+    } /* while (1) */
+
+    return 0;
+}
+
+static afp_child_t *dsi_start(AFPObj *obj, DSI *dsi,
+                              server_child_t *server_children)
+{
+    afp_child_t *child = NULL;
+
+    if (dsi_getsession(dsi, server_children, obj->options.tickleval, &child) != 0) {
+        if (errno) {
+            LOG(log_error, logtype_afpd, "dsi_start: session error: %s", strerror(errno));
+        }
+
+        return NULL;
+    }
+
+    /* we've forked. */
+    if (child == NULL) {
+        configfree(obj, dsi);
+        afp_over_dsi(obj); /* start a session */
+        exit(0);
+    }
+
+    return child;
+}
+#ifndef NO_DDP
+static afp_child_t *asp_start(AFPObj *obj, server_child_t *active_children)
+{
+    ASP asp;
+    afp_child_t *child = NULL;
+
+    if (!(asp = asp_getsession(obj->handle, active_children,
+                               obj->options.tickleval, &child))) {
+        LOG(log_error, logtype_afpd, "main: asp_getsession: %s", strerror(errno));
+        exit(EXITERR_CLNT);
+    }
+
+    if (asp->child) {
+        afp_over_asp(obj);
+        exit(0);
+    }
+
+    return child;
+}
+static void asp_cleanup(const AFPObj *obj)
+{
+    /* we need to stop tickle handler */
+    asp_stop_tickle();
+    nbp_unrgstr(obj->Obj, obj->Type, obj->Zone,
+                &obj->options.ddpaddr);
+}
+#endif /* no afp/asp */
