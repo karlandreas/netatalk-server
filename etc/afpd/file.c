@@ -15,6 +15,10 @@
 #include <sys/param.h>
 #include <utime.h>
 
+#include <atalk/acl.h>
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+#include <acl/libacl.h>
+#endif
 #include <atalk/adouble.h>
 #include <atalk/afp.h>
 #include <atalk/afp_util.h>
@@ -2388,8 +2392,17 @@ int copyfile(struct vol *s_vol,
 
         (void)ad_setid(&add, stdest.st_dev, stdest.st_ino, id, d_dir->d_did,
                        d_vol->v_stamp);
-        ad_flush(&add);
+        if (ad_flush(&add) < 0 && !err) {
+            err = errno ? errno : EIO;
+        }
     }
+
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+    if (!err && d_vol->vfs->vfs_copy_acl(d_vol, ad_data_fileno(adp),
+                                         ad_data_fileno(&add)) < 0) {
+        err = errno;
+    }
+#endif
 
 error:
 
@@ -3057,6 +3070,104 @@ static struct adouble *find_adouble(const AFPObj *obj, struct vol *vol,
 
 #define APPLETEMP ".AppleTempXXXXXX"
 
+static bool exchange_same_inode(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+static mode_t exchange_mode(const struct vol *vol, const struct stat *current,
+                            const struct stat *original)
+{
+    return (original->st_mode | (current->st_mode & 07000) | vol_fperm(vol))
+           & ~vol_umask(vol) & 07777;
+}
+
+static int exchange_set_permissions(const struct vol *vol, char *name,
+                                    const struct stat *moved,
+                                    const struct stat *original)
+{
+    struct stat st;
+
+    if (ostat(name, &st, vol_syml_opt(vol)) < 0 ||
+            !exchange_same_inode(&st, moved)) {
+        return -1;
+    }
+
+    if (st.st_uid != original->st_uid || st.st_gid != original->st_gid) {
+        if (ochown(name, original->st_uid, original->st_gid,
+                   vol_syml_opt(vol)) < 0 ||
+                vol->vfs->vfs_chown(vol, name, original->st_uid,
+                                    original->st_gid) < 0 ||
+                ostat(name, &st, vol_syml_opt(vol)) < 0 ||
+                !exchange_same_inode(&st, moved)) {
+            return -1;
+        }
+    }
+
+    mode_t mode = exchange_mode(vol, &st, original);
+
+    if ((st.st_mode & 07777) != mode) {
+        if (ochmod(name, mode, &st, vol_syml_opt(vol) | vol_chmod_opt(vol)) < 0 ||
+                vol->vfs->vfs_setfilmode(vol, name,
+                                        original->st_mode | vol_fperm(vol), &st) < 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+static int exchange_read_acl(const char *name, struct stat *original,
+                             int *fd, acl_t *acl)
+{
+    struct stat st;
+
+    if (!S_ISREG(original->st_mode)) {
+        return 0;
+    }
+
+    *fd = open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+    if (*fd < 0 && errno == EACCES) {
+        *fd = open(name, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    }
+
+    if (*fd < 0 || fstat(*fd, &st) < 0 || !exchange_same_inode(&st, original)) {
+        return -1;
+    }
+
+    *original = st;
+    *acl = acl_get_fd(*fd);
+    return *acl ? acl_equiv_mode(*acl, NULL) : (errno == ENOTSUP ? 0 : -1);
+}
+
+static bool exchange_acl_compatible(const struct vol *vol,
+                                    const struct stat *a, const struct stat *b)
+{
+    return a->st_uid == b->st_uid && a->st_gid == b->st_gid &&
+           (a->st_mode & 07777) == (b->st_mode & 07777) &&
+           exchange_mode(vol, a, b) == (b->st_mode & 07777);
+}
+#endif
+
+/* A failed VFS rename can leave a partially moved object. Only attempt
+ * name recovery when the expected inode is present and the old name is free. */
+static int exchange_rollback_name(struct vol *vol, struct dir *dir,
+                                  char *from, char *to, char *name,
+                                  struct adouble *ad, const struct stat *expected)
+{
+    struct stat st;
+
+    if (ostat(from, &st, vol_syml_opt(vol)) < 0 ||
+            !exchange_same_inode(&st, expected) ||
+            lstat(to, &st) == 0 || errno != ENOENT) {
+        return AFPERR_MISC;
+    }
+
+    return renamefile(vol, dir, -1, from, to, name, ad);
+}
+
 int afp_exchangefiles(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
                       char *rbuf _U_, size_t *rbuflen)
 {
@@ -3068,6 +3179,11 @@ int afp_exchangefiles(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
     struct path         *path;
     int                 err;
     int                 fd;
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+    int srcfd = -1, dstfd = -1;
+    acl_t srcacl = NULL, dstacl = NULL;
+    bool native_acls = false, swap_acls = false;
+#endif
     struct adouble	ads;
     struct adouble	add;
     struct adouble	*adsp = NULL;
@@ -3270,6 +3386,40 @@ int afp_exchangefiles(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
         goto err_exchangefile;
     }
 
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+    int src_extended = exchange_read_acl(p, &srcst, &srcfd, &srcacl);
+    int dst_extended = exchange_read_acl(upath, &destst, &dstfd, &dstacl);
+
+    if (src_extended < 0 || dst_extended < 0) {
+        err = AFPERR_ACCESS;
+        goto err_exchangefile;
+    }
+
+    native_acls = src_extended || dst_extended;
+
+    if (native_acls) {
+        if (!srcacl || !dstacl || !exchange_acl_compatible(vol, &srcst, &destst)) {
+            err = AFPERR_ACCESS;
+            goto err_exchangefile;
+        }
+
+        int comparison = acl_cmp(srcacl, dstacl);
+
+        if (comparison < 0) {
+            err = AFPERR_MISC;
+            goto err_exchangefile;
+        }
+
+        swap_acls = comparison != 0;
+
+        if (swap_acls && (srcst.st_uid != geteuid() ||
+                          srcst.st_nlink != 1 || destst.st_nlink != 1)) {
+            err = AFPERR_ACCESS;
+            goto err_exchangefile;
+        }
+    }
+#endif
+
     /* construct a temp name.
      * NOTE: the temp file will be in the dest file's directory. it
      * will also be inaccessible from AFP. */
@@ -3310,14 +3460,24 @@ int afp_exchangefiles(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
      */
     if (sid) {
         AFP_CNID_START("cnid_delete");
-        cnid_delete(vol->v_cdb, sid);
+        int result = cnid_delete(vol->v_cdb, sid);
         AFP_CNID_DONE();
+
+        if (result != 0) {
+            err = AFPERR_MISC;
+            goto err_temp_to_dest;
+        }
     }
 
     if (did) {
         AFP_CNID_START("cnid_delete");
-        cnid_delete(vol->v_cdb, did);
+        int result = cnid_delete(vol->v_cdb, did);
         AFP_CNID_DONE();
+
+        if (result != 0) {
+            err = AFPERR_MISC;
+            goto err_temp_to_dest;
+        }
     }
 
     if ((did && ((crossdev && ostat(upath, &srcst, vol_syml_opt(vol)) < 0) ||
@@ -3423,70 +3583,127 @@ int afp_exchangefiles(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
             goto err_temp_to_dest;
         }
 
-        ad_flush(adsp);
-        ad_flush(addp);
+        int flush_src = ad_flush(adsp);
+        int flush_dst = ad_flush(addp);
+        int close_src = opened_ads ? ad_close(adsp, ADFLAGS_HF) : 0;
+        int close_dst = opened_add ? ad_close(addp, ADFLAGS_HF) : 0;
 
-        if (opened_ads) {
-            ad_close(adsp, ADFLAGS_HF);
-        }
-
-        if (opened_add) {
-            ad_close(addp, ADFLAGS_HF);
+        if (flush_src || flush_dst || close_src || close_dst) {
+            err = AFPERR_MISC;
+            goto err_temp_to_dest;
         }
     }
 
     /* FIXME: we should switch resource fork too */
 
-    /* here we need to reopen if crossdev */
-    if (sid && ad_setid(addp, destst.st_dev, destst.st_ino,  sid, sdir->d_did,
-                        vol->v_stamp)) {
-        ad_flush(addp);
+    if ((sid && ad_setid(addp, destst.st_dev, destst.st_ino, sid, sdir->d_did,
+                         vol->v_stamp) && ad_flush(addp) != 0) ||
+            (did && ad_setid(adsp, srcst.st_dev, srcst.st_ino, did, curdir->d_did,
+                             vol->v_stamp) && ad_flush(adsp) != 0)) {
+        err = AFPERR_MISC;
+        goto err_temp_to_dest;
     }
 
-    if (did && ad_setid(adsp, srcst.st_dev, srcst.st_ino,  did, curdir->d_did,
-                        vol->v_stamp)) {
-        ad_flush(adsp);
-    }
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+    if (native_acls) {
+        struct stat moved_src, moved_dst;
 
-    /* change perms, src gets dest perm and vice versa */
-    become_root();
-    /*
-     * we need to exchange ACL entries as well
-     */
-#if 0
-    exchange_acls(vol, p, upath);
+        if (lstat(upath, &moved_src) < 0 || lstat(p, &moved_dst) < 0 ||
+                !exchange_same_inode(&moved_src, &srcst) ||
+                !exchange_same_inode(&moved_dst, &destst) ||
+                !exchange_acl_compatible(vol, &moved_src, &srcst) ||
+                !exchange_acl_compatible(vol, &moved_dst, &destst) ||
+                (swap_acls && (moved_src.st_nlink != 1 || moved_dst.st_nlink != 1))) {
+            err = AFPERR_ACCESS;
+            goto err_temp_to_dest;
+        }
+
+        /* The renames move inodes. Restore the access ACL at each pathname
+         * using the authenticated user and descriptors to those inodes. */
+        if (swap_acls) {
+            if (acl_set_fd(srcfd, dstacl) < 0) {
+                err = AFPERR_ACCESS;
+                goto err_temp_to_dest;
+            }
+
+            if (acl_set_fd(dstfd, srcacl) < 0) {
+                if (acl_set_fd(srcfd, srcacl) < 0) {
+                    LOG(log_error, logtype_afpd,
+                        "afp_exchangefiles: could not restore ACL on '%s': %s",
+                        upath, strerror(errno));
+                }
+
+                err = AFPERR_ACCESS;
+                goto err_temp_to_dest;
+            }
+        }
+    } else
 #endif
-    path->st = srcst;
-    path->st_valid = 1;
-    path->st_errno = 0;
-    path->m_name = NULL;
-    path->u_name = upath;
-    setfilunixmode(vol, path, destst.st_mode);
-    setfilowner(vol, destst.st_uid, destst.st_gid, path);
-    path->st = destst;
-    path->st_valid = 1;
-    path->st_errno = 0;
-    path->u_name = p;
-    setfilunixmode(vol, path, srcst.st_mode);
-    setfilowner(vol, srcst.st_uid, srcst.st_gid, path);
-    unbecome_root();
+    {
+        become_root();
+        int perm_error = exchange_set_permissions(vol, upath, &srcst, &destst);
+
+        if (!perm_error) {
+            perm_error = exchange_set_permissions(vol, p, &destst, &srcst);
+        }
+
+        unbecome_root();
+
+        if (perm_error) {
+            err = AFPERR_ACCESS;
+            goto err_temp_to_dest;
+        }
+    }
+
     err = AFP_OK;
     goto err_exchangefile;
     /* all this stuff is so that we can unwind a failed operation
      * properly. */
 err_temp_to_dest:
-    /* rename dest to temp */
-    renamefile(vol, curdir, -1, upath, temp, temp, adsp);
-    of_rename(vol, s_of, curdir, upath, curdir, temp);
+    if (exchange_rollback_name(vol, curdir, upath, temp, temp, adsp, &srcst) != AFP_OK ||
+            of_rename(vol, s_of, curdir, upath, curdir, temp) != AFP_OK) {
+        goto err_rollback;
+    }
+
 err_dest_to_src:
-    /* rename source back to dest */
-    renamefile(vol, curdir, -1, p, upath, path->m_name, addp);
-    of_rename(vol, d_of, sdir, spath, curdir, path->m_name);
+    if (exchange_rollback_name(vol, curdir, p, upath, path->m_name, addp,
+                               &destst) != AFP_OK ||
+            of_rename(vol, d_of, sdir, spath, curdir, path->m_name) != AFP_OK) {
+        goto err_rollback;
+    }
+
 err_src_to_tmp:
-    /* rename temp back to source */
-    renamefile(vol, curdir, -1, temp, p, spath, adsp);
-    of_rename(vol, s_of, curdir, temp, sdir, spath);
+    if (exchange_rollback_name(vol, curdir, temp, p, spath, adsp, &srcst) != AFP_OK ||
+            of_rename(vol, s_of, curdir, temp, sdir, spath) != AFP_OK) {
+        goto err_rollback;
+    }
+
+    goto err_exchangefile;
+
+err_rollback:
+    LOG(log_error, logtype_afpd,
+        "afp_exchangefiles: rollback incomplete for '%s' and '%s' (temporary name '%s'); AFP error %d",
+        p, upath, temp, err);
+    err = AFPERR_MISC;
 err_exchangefile:
+
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+    if (srcacl) {
+        acl_free(srcacl);
+    }
+
+    if (dstacl) {
+        acl_free(dstacl);
+    }
+
+    if (srcfd >= 0) {
+        close(srcfd);
+    }
+
+    if (dstfd >= 0) {
+        close(dstfd);
+    }
+#endif
 
     if (!s_of && adsp && ad_meta_fileno(adsp) != -1) {   /* META */
         ad_close(adsp, ADFLAGS_HF);

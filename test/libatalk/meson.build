@@ -61,3 +61,14 @@ test(
     env: adouble_convert_env,
     depends: adouble_convert_depends,
 )
+
+rename_noreplace_test = executable(
+    'rename_noreplace_test',
+    'test_rename_noreplace.c',
+    include_directories: root_includes,
+    dependencies: [bstring, iniparser],
+    link_with: libatalk,
+    install: false,
+)
+
+test('libatalk exclusive rename', rename_noreplace_test)

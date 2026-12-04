@@ -30,6 +30,9 @@
 #include <unistd.h>
 
 #include <atalk/acl.h>
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+#include <acl/libacl.h>
+#endif
 #include <atalk/adouble.h>
 #include <atalk/afp.h>
 #include <atalk/bstrlib_compat.h>
@@ -935,6 +938,57 @@ static int vfs_copyfile(const struct vol *vol, int sfd, const char *src,
     return ret;
 }
 
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+static int copy_posix_acl(const struct vol *vol, int src, int dst)
+{
+    struct stat source, dest;
+    mode_t mode;
+    int ret = 0;
+
+    /* Symbolic links have no POSIX access ACL. */
+    if (src < 0 || dst < 0) {
+        return 0;
+    }
+
+    acl_t acl = acl_get_fd(src);
+
+    if (!acl) {
+        return errno == ENOTSUP ? 0 : -1;
+    }
+
+    int extended = acl_equiv_mode(acl, &mode);
+
+    if (extended < 0) {
+        ret = -1;
+    } else if (extended) {
+        if (fstat(src, &source) < 0 || fstat(dst, &dest) < 0) {
+            ret = -1;
+        } else if (source.st_uid != dest.st_uid || source.st_gid != dest.st_gid ||
+                   (mode & ~dest.st_mode & 0777) ||
+                   (mode & vol_umask(vol)) ||
+                   (vol_fperm(vol) & ~mode & 0777)) {
+            /* The base ACL entries depend on inode ownership. Keep the
+             * destination's creation policy when it conflicts with the ACL. */
+            errno = EACCES;
+            ret = -1;
+        } else {
+            ret = acl_set_fd(dst, acl);
+        }
+    }
+
+    int saved_errno = errno;
+    acl_free(acl);
+    errno = saved_errno;
+    return ret;
+}
+
+static int vfs_copy_acl(const struct vol *vol, int src, int dst)
+{
+    const struct vfs_ops *ops = vol->vfs_modules[2];
+    return ops && ops->vfs_copy_acl ? ops->vfs_copy_acl(vol, src, dst) : 0;
+}
+#endif
+
 #ifdef HAVE_ACLS
 #ifdef HAVE_NFSV4_ACLS
 static int vfs_solaris_acl(const struct vol *vol, const char *path, int cmd,
@@ -1139,6 +1193,9 @@ static struct vfs_ops vfs_master_funcs = {
     vfs_deletefile,
     vfs_renamefile,
     vfs_copyfile,
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+    vfs_copy_acl,
+#endif
 #ifdef HAVE_ACLS
 #ifdef HAVE_NFSV4_ACLS
     vfs_solaris_acl,
@@ -1315,6 +1372,9 @@ static struct vfs_ops netatalk_posix_acl_adouble = {
     .vfs_deletefile = NULL,
     .vfs_renamefile = NULL,
     .vfs_copyfile = NULL,
+#ifdef __linux__
+    .vfs_copy_acl = copy_posix_acl,
+#endif
     .vfs_posix_acl = RF_posix_acl,
     .vfs_remove_acl = RF_posix_remove_acl,
     .vfs_ea_getsize = NULL,

@@ -107,6 +107,9 @@ struct vfs_ops {
     vfs_deletefile_fn vfs_deletefile;
     vfs_renamefile_fn vfs_renamefile;
     vfs_copyfile_fn vfs_copyfile;
+#if defined(__linux__) && defined(HAVE_POSIX_ACLS)
+    int (*vfs_copy_acl)(const struct vol *vol, int src, int dst);
+#endif
 
 #ifdef HAVE_ACLS
 #ifdef HAVE_NFSV4_ACLS

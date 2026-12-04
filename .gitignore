@@ -7,3 +7,14 @@ include/atalk/afp_dtrace.h
 # Temporary build files
 build/**
 *.pot
+
+# Local desktop and Python artifacts
+.DS_Store
+__pycache__/
+*.py[cod]
+
+# Private Stage 7 lab material
+/stage7c8/
+/stage7c9/
+/stage7c10/
+/test/server-metadata/

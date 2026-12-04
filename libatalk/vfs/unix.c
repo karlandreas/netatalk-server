@@ -14,6 +14,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/syscall.h>
+#endif
 
 #include <atalk/acl.h>
 #include <atalk/afp.h>
@@ -334,6 +338,18 @@ int unix_rename(int sfd, const char *oldpath, int dfd, const char *newpath)
     }
 
     return 0;
+}
+
+int unix_rename_noreplace(int sfd _U_, const char *oldpath _U_, int dfd _U_,
+                          const char *newpath _U_)
+{
+#if defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    return syscall(SYS_renameat2, sfd == -1 ? AT_FDCWD : sfd, oldpath,
+                   dfd == -1 ? AT_FDCWD : dfd, newpath, RENAME_NOREPLACE);
+#else
+    errno = EOPNOTSUPP;
+    return -1;
+#endif
 }
 
 /*!

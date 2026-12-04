@@ -296,18 +296,166 @@ int check_name(const struct vol *vol, char *name)
   @brief move and rename sdir:oldname to curdir:newname in volume vol
   @note special care is needed for lock
 */
+#if defined(__linux__) && !defined(HAVE_EAFD)
+static int exclusive_move_error(int error)
+{
+    switch (error) {
+    case EEXIST:
+    case ENOTEMPTY:
+        return AFPERR_EXIST;
+    case ENOSYS:
+    case EOPNOTSUPP:
+        return AFPERR_NOOP;
+    case EXDEV:
+    case EINVAL:
+        return AFPERR_CANTMOVE;
+    case EACCES:
+    case EPERM:
+        return AFPERR_ACCESS;
+    case EROFS:
+        return AFPERR_VLOCK;
+    case ENOENT:
+        return AFPERR_NOOBJ;
+    default:
+        return AFPERR_MISC;
+    }
+}
+
+#endif
+
+static bool move_identity_matches(const struct stat *expected,
+                                  const struct stat *actual)
+{
+    return expected->st_dev == actual->st_dev &&
+           expected->st_ino == actual->st_ino;
+}
+
+/* The EA format stores the header on the inode and uses one separate
+ * resource file on Linux. Keep both names for inspection on a partial move. */
+static int exclusive_move(const struct vol *vol _U_, int sfd _U_,
+                          const char *src _U_, const char *dst _U_,
+                          bool isdir _U_, struct stat *identity _U_, bool *moved _U_)
+{
+#if defined(__linux__) && !defined(HAVE_EAFD)
+    char side_src[MAXPATHLEN + 1], side_dst[MAXPATHLEN + 1];
+    struct stat side, current;
+    int dirfd = sfd == -1 ? AT_FDCWD : sfd;
+
+    if (vol->v_adouble != AD_VERSION_EA ||
+            (vol->v_vfs_ea != AFPVOL_EA_SYS && vol->v_vfs_ea != AFPVOL_EA_NONE)) {
+        return AFPERR_NOOP;
+    }
+
+    if (fstatat(dirfd, src, identity, AT_SYMLINK_NOFOLLOW) < 0) {
+        return exclusive_move_error(errno);
+    }
+
+    if (isdir ? !S_ISDIR(identity->st_mode) : !S_ISREG(identity->st_mode)) {
+        return AFPERR_BADTYPE;
+    }
+
+    /* ad_path_osx uses a shared buffer and prefixes the final component.
+     * Leave room for the prefix before passing an absolute directory path. */
+    if (strlen(src) > MAXPATHLEN - 2 || strlen(dst) > MAXPATHLEN - 2 ||
+            strlcpy(side_src, vol->ad_path(src, 0), sizeof(side_src)) >= sizeof(side_src) ||
+            strlcpy(side_dst, vol->ad_path(dst, 0), sizeof(side_dst)) >= sizeof(side_dst)) {
+        return AFPERR_PARAM;
+    }
+
+    if (lstat(side_dst, &current) == 0) {
+        return AFPERR_EXIST;
+    }
+
+    if (errno != ENOENT) {
+        return exclusive_move_error(errno);
+    }
+
+    bool has_side = fstatat(dirfd, side_src, &side, AT_SYMLINK_NOFOLLOW) == 0;
+
+    if (!has_side && errno != ENOENT) {
+        return exclusive_move_error(errno);
+    }
+
+    if (has_side && (isdir || !S_ISREG(side.st_mode))) {
+        return AFPERR_NOOP;
+    }
+
+    if (unix_rename_noreplace(sfd, src, -1, dst) < 0) {
+        return exclusive_move_error(errno);
+    }
+
+    *moved = true;
+
+    if (lstat(dst, &current) < 0 || !move_identity_matches(identity, &current)) {
+        return AFPERR_MISC;
+    }
+
+    if (has_side && (fstatat(dirfd, side_src, &current, AT_SYMLINK_NOFOLLOW) < 0 ||
+                     !move_identity_matches(&side, &current) ||
+                     unix_rename_noreplace(sfd, side_src, -1, side_dst) < 0 ||
+                     lstat(side_dst, &current) < 0 || !move_identity_matches(&side, &current))) {
+        return AFPERR_MISC;
+    }
+
+    if (!has_side && (lstat(side_dst, &current) == 0 || errno != ENOENT ||
+                      fstatat(dirfd, side_src, &current, AT_SYMLINK_NOFOLLOW) == 0 ||
+                      errno != ENOENT)) {
+        return AFPERR_MISC;
+    }
+
+    return AFP_OK;
+#else
+    return AFPERR_NOOP;
+#endif
+}
+
+static int exclusive_move_metadata(struct vol *vol, struct adouble *ad,
+                                   char *dst, const char *name, int flags,
+                                   const struct stat *identity, cnid_t id, struct stat *st)
+{
+    int rc = AFP_OK;
+
+    if (ad_open(ad, dst, flags | ADFLAGS_HF | ADFLAGS_RDWR) == 0) {
+        if (fstat(ad_meta_fileno(ad), st) < 0 || !move_identity_matches(identity, st) ||
+                ad_setname(ad, name) < 0 ||
+                (id && !ad_setid(ad, st->st_dev, st->st_ino, id, curdir->d_did,
+                                 vol->v_stamp)) ||
+                ad_flush(ad) != 0) {
+            rc = AFPERR_MISC;
+        }
+
+        if (ad_close(ad, ADFLAGS_HF) != 0) {
+            rc = AFPERR_MISC;
+        }
+    } else if (errno != ENOENT) {
+        return AFPERR_MISC;
+    }
+
+    if (rc != AFP_OK || lstat(dst, st) < 0 || !move_identity_matches(identity, st)) {
+        return AFPERR_MISC;
+    }
+
+    if (id && cnid_update(vol->v_cdb, id, st, curdir->d_did, dst,
+                          strlen(dst)) != 0) {
+        return AFPERR_MISC;
+    }
+
+    return AFP_OK;
+}
+
 static int moveandrename(const AFPObj *obj,
                          struct vol *vol,
                          struct dir *sdir,
                          int sdir_fd,
                          char *oldname,
                          char *newname,
-                         int isdir)
+                         int isdir, bool exclusive)
 {
     char            *oldunixname = NULL;
     char            *upath;
     int             rc;
-    struct stat     *st, nst;
+    struct stat     *st, nst, identity;
+    bool            moved = false;
     int             adflags;
     struct adouble	ad;
     struct adouble	*adp;
@@ -477,7 +625,21 @@ static int moveandrename(const AFPObj *obj,
     }
 
     /* Perform the rename */
-    if (!isdir) {
+    if (exclusive) {
+        rc = exclusive_move(vol, sdir_fd, oldunixname, upath, isdir, &identity, &moved);
+
+        if (moved && !isdir && of_rename(vol, opened, sdir, oldname,
+                                         curdir, newname) != AFP_OK) {
+            rc = AFPERR_MISC;
+        }
+
+        if (rc == AFP_OK) {
+            struct adouble metadata;
+            ad_init(&metadata, vol);
+            rc = exclusive_move_metadata(vol, &metadata, upath, newname, adflags,
+                                         &identity, id, st);
+        }
+    } else if (!isdir) {
         path.st_valid = 1;
         path.st_errno = errno;
 
@@ -496,7 +658,7 @@ static int moveandrename(const AFPObj *obj,
 
     if (rc == AFP_OK && id) {
         /* renaming may have moved the file/dir across a filesystem */
-        if (stat(upath, st) < 0) {
+        if (!exclusive && stat(upath, st) < 0) {
             rc = AFPERR_MISC;
             goto exit;
         }
@@ -575,7 +737,7 @@ static int moveandrename(const AFPObj *obj,
 
         /* Fixup adouble info — separate ad_open for CNID write.
          * adflags includes ADFLAGS_DIR for directories (set at line 301). */
-        if (ad_open(adp, upath, adflags | ADFLAGS_HF | ADFLAGS_RDWR) == 0) {
+        if (!exclusive && ad_open(adp, upath, adflags | ADFLAGS_HF | ADFLAGS_RDWR) == 0) {
             ad_setid(adp, st->st_dev, st->st_ino, id, curdir->d_did, vol->v_stamp);
             ad_flush(adp);
             /* Update cache with written data before close */
@@ -591,9 +753,11 @@ static int moveandrename(const AFPObj *obj,
 
         /* fix up the catalog entry */
         size_t upath_len = upath ? strnlen(upath, CNID_MAX_PATH_LEN) : 0;
-        AFP_CNID_START("cnid_update");
-        cnid_update(vol->v_cdb, id, st, curdir->d_did, upath, upath_len);
-        AFP_CNID_DONE();
+        if (!exclusive) {
+            AFP_CNID_START("cnid_update");
+            cnid_update(vol->v_cdb, id, st, curdir->d_did, upath, upath_len);
+            AFP_CNID_DONE();
+        }
 
         /* Send hints to afpd siblings — rename/move completed */
         if (isdir && sdir) {
@@ -614,6 +778,12 @@ static int moveandrename(const AFPObj *obj,
     }
 
 exit:
+
+    if (moved && rc != AFP_OK) {
+        LOG(log_error, logtype_afpd,
+            "moveandrename: incomplete move from '%s/%s' to '%s/%s'; retain data and resource files",
+            bdata(saved_sdir_fullpath), oldunixname, bdata(curdir->d_fullpath), upath);
+    }
 
     if (cwd_fd != -1) {
         close(cwd_fd);
@@ -711,7 +881,7 @@ int afp_rename(AFPObj *obj, char *ibuf, size_t ibuflen _U_, char *rbuf _U_,
         return AFP_OK;
     }
 
-    rc = moveandrename(obj, vol, sdir, -1, oldname, newname, isdir);
+    rc = moveandrename(obj, vol, sdir, -1, oldname, newname, isdir, false);
 
     if (rc == AFP_OK) {
         setvoltime(obj, vol);
@@ -1274,7 +1444,7 @@ int afp_moveandrename(AFPObj *obj, char *ibuf, size_t ibuflen _U_,
     /* This does the work */
     LOG(log_debug, logtype_afpd, "afp_move(oldname:'%s', newname:'%s', isdir:%u)",
         oldname, newname, isdir);
-    rc = moveandrename(obj, vol, sdir, sdir_fd, oldname, newname, isdir);
+    rc = moveandrename(obj, vol, sdir, sdir_fd, oldname, newname, isdir, true);
 
     if (rc == AFP_OK) {
         char *upath = mtoupath(vol, newname, pdid, utf8_encoding(obj));
